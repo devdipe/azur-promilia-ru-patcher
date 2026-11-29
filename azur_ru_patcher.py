@@ -18,7 +18,7 @@ import lz4.block
 from Crypto.Cipher import AES
 from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 GITHUB_REPO = "devdipe/azur-promilia-ru-patcher"
 APP_TITLE = f"Azur Promilia — Русификатор (JP PC) v{APP_VERSION}"
 MUTEX_NAME = "Local\\AzurPromilia_RU_Patcher_SingleInstance_v2"
