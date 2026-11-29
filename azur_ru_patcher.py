@@ -18,7 +18,7 @@ import lz4.block
 from Crypto.Cipher import AES
 from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
-APP_VERSION = "0.1.1"
+APP_VERSION = "0.1.2"
 GITHUB_REPO = "devdipe/azur-promilia-ru-patcher"
 APP_TITLE_PREFIX = "Azur Promilia — Русификатор (JP PC)"
 APP_TITLE = f"{APP_TITLE_PREFIX} v{APP_VERSION}"
@@ -979,8 +979,51 @@ def parse_semver(v: str) -> tuple[int, ...]:
     return tuple(nums)
 
 
+LOCAL_CHANGELOG = [
+    (
+        "v0.1.2",
+        "2026-11-29",
+        "• Добавлен встроенный Changelog (кнопка «Изменения» в шапке) — автоматически подтягивает список обновлений с GitHub Releases.\n"
+        "• При наличии новой версии список изменений показывается прямо перед обновлением.\n"
+        "• Сохранена полная совместимость автообновления с предыдущими версиями.",
+    ),
+    (
+        "v0.1.1",
+        "2026-11-29",
+        "• Исправлены повторяющиеся строки текста («Главная / Главная / ...»): 138 проблемных строк перепереведены, 0 дубликатов.\n"
+        "• Исправлена ошибка автообновления (Failed to load Python DLL ...\\_MEI...\\python314.dll) с полной изоляцией загрузчика.\n"
+        "• Патчер переведён на нативное тёмное окно Windows — больше не пропадает при сворачивании и всегда виден в панели задач и Alt+Tab.",
+    ),
+    (
+        "v0.1.0",
+        "2026-11-29",
+        "• Первый релиз русификатора Azur Promilia (JP PC).\n"
+        "• Перевод ~99.7% строк VStringPool (76 180 строк) + Static UI (LZ4HC-12) + шрифты Segoe UI (включая катсцены и HUD).\n"
+        "• Автоматический бэкап оригинальных файлов, откат в 1 клик, защита от повторного запуска и автообновление через GitHub Releases.",
+    ),
+]
+
+
+def fetch_github_changelog() -> list[tuple[str, str, str]]:
+    """Fetch release history from GitHub Releases API: [(tag, date, body), ...]."""
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15"
+    req = urllib.request.Request(url, headers={"User-Agent": f"AzurPromiliaRUPatcher/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        items = json.loads(resp.read().decode("utf-8"))
+    out = []
+    for rel in items:
+        if rel.get("draft"):
+            continue
+        tag = str(rel.get("tag_name", "")).strip()
+        pub = str(rel.get("published_at") or rel.get("created_at") or "")[:10]
+        body = str(rel.get("body") or "").strip()
+        if tag:
+            out.append((tag, pub, body))
+    return out
+
+
 def check_github_update():
-    """Returns (latest_tag, download_url) if a newer version exists on GitHub Releases, else None."""
+    """Returns (latest_tag, download_url, body) if a newer version exists on GitHub Releases, else None."""
     url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
     req = urllib.request.Request(url, headers={"User-Agent": f"AzurPromiliaRUPatcher/{APP_VERSION}"})
     with urllib.request.urlopen(req, timeout=8) as resp:
@@ -988,10 +1031,11 @@ def check_github_update():
     tag = str(data.get("tag_name", "")).strip()
     if not tag or parse_semver(tag) <= parse_semver(APP_VERSION):
         return None
+    body = str(data.get("body") or "").strip()
     for asset in data.get("assets", []):
         name = str(asset.get("name", ""))
         if name.lower().endswith(".exe"):
-            return tag, asset["browser_download_url"]
+            return tag, asset["browser_download_url"], body
     return None
 
 
@@ -1193,9 +1237,17 @@ class PatcherApp:
 
     def _build_ui(self):
         self.canvas.create_text(
-            42, 40, anchor="w", text=f"✦  AZUR PROMILIA  ·  РУСИФИКАТОР (JP PC)  v{APP_VERSION}",
-            fill="#f5e7c4", font=("Segoe UI Semibold", 11)
+            36, 40, anchor="w", text=f"✦  AZUR PROMILIA · РУСИФИКАТОР v{APP_VERSION}",
+            fill="#f5e7c4", font=("Segoe UI Semibold", 10)
         )
+
+        self.changelog_win = None
+        self.btn_changelog = tk.Button(
+            self.root, text="📋 Изменения", command=self._open_changelog, bg="#162447", fg="#cfe8ff",
+            activebackground="#233a6e", activeforeground="#ffffff", bd=0,
+            font=("Segoe UI Semibold", 8), cursor="hand2"
+        )
+        self.canvas.create_window(self.W - 80, 40, window=self.btn_changelog, width=96, height=24)
 
         self.update_info = None
         self.btn_update = tk.Button(
@@ -1341,18 +1393,129 @@ class PatcherApp:
             try:
                 res = check_github_update()
                 if res:
-                    tag, url = res
-                    self.root.after(0, lambda: self._show_update_available(tag, url))
+                    tag, url, body = res
+                    self.root.after(0, lambda: self._show_update_available(tag, url, body))
             except Exception:
                 pass
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _show_update_available(self, tag: str, url: str):
-        self.update_info = (tag, url)
+    def _show_update_available(self, tag: str, url: str, body: str = ""):
+        self.update_info = (tag, url, body)
         self.btn_update.config(text=f"⬇ Обновить до {tag}")
         if self.update_btn_win is None:
-            self.update_btn_win = self.canvas.create_window(self.W - 104, 40, window=self.btn_update, width=136, height=24)
+            self.update_btn_win = self.canvas.create_window(self.W - 200, 40, window=self.btn_update, width=130, height=24)
+
+    @staticmethod
+    def _clean_md_lines(body: str) -> list[str]:
+        lines = []
+        for raw in (body or "").splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            if s.startswith("#"):
+                s = s.lstrip("#").strip()
+                if s.lower().startswith("что нового"):
+                    continue
+            s = s.replace("**", "").replace("`", "")
+            if s.startswith("- "):
+                s = "• " + s[2:]
+            elif s.startswith("> "):
+                s = "ℹ " + s[2:]
+            lines.append(s)
+        return lines
+
+    def _open_changelog(self):
+        if self.changelog_win is not None and self.changelog_win.winfo_exists():
+            self.changelog_win.lift()
+            self.changelog_win.focus_force()
+            return
+
+        win = tk.Toplevel(self.root)
+        self.changelog_win = win
+        win.title(f"История изменений — Azur Promilia RU")
+        win.configure(bg="#0d1326")
+        w, h = 560, 420
+        rx = self.root.winfo_x() + (self.W - w) // 2
+        ry = self.root.winfo_y() + (self.H - h) // 2
+        win.geometry(f"{w}x{h}+{max(0, rx)}+{max(0, ry)}")
+        win.resizable(True, True)
+        win.minsize(440, 300)
+        enable_dark_titlebar(win)
+
+        hdr = tk.Frame(win, bg="#111c3a", height=42)
+        hdr.pack(fill="x")
+        tk.Label(
+            hdr, text="✦  ИСТОРИЯ ИЗМЕНЕНИЙ (CHANGELOG)", bg="#111c3a", fg="#f0d38c",
+            font=("Segoe UI Semibold", 10), padx=14, pady=10
+        ).pack(side="left")
+        status_lbl = tk.Label(
+            hdr, text="Загрузка с GitHub...", bg="#111c3a", fg="#7aa2c9",
+            font=("Segoe UI", 8), padx=12
+        )
+        status_lbl.pack(side="right")
+
+        body_frame = tk.Frame(win, bg="#0d1326", padx=12, pady=10)
+        body_frame.pack(fill="both", expand=True)
+
+        scroll = tk.Scrollbar(body_frame)
+        scroll.pack(side="right", fill="y")
+
+        txt = tk.Text(
+            body_frame, wrap="word", bg="#0a1022", fg="#dceeff", relief="flat",
+            font=("Segoe UI", 9), padx=12, pady=10, spacing1=2, spacing3=4,
+            yscrollcommand=scroll.set, highlightthickness=1, highlightbackground="#264573"
+        )
+        txt.pack(side="left", fill="both", expand=True)
+        scroll.config(command=txt.yview)
+
+        txt.tag_config("ver", foreground="#f0d38c", font=("Segoe UI Semibold", 11))
+        txt.tag_config("cur", foreground="#4ade80", font=("Segoe UI Semibold", 9))
+        txt.tag_config("date", foreground="#7aa2c9", font=("Segoe UI", 9))
+        txt.tag_config("bullet", foreground="#e6f2ff", font=("Segoe UI", 9), lmargin1=8, lmargin2=20)
+        txt.tag_config("sep", foreground="#223b66", font=("Segoe UI", 8))
+
+        def render(entries: list[tuple[str, str, str]], source_text: str):
+            if not win.winfo_exists():
+                return
+            txt.config(state="normal")
+            txt.delete("1.0", "end")
+            for idx, (tag, pub, body) in enumerate(entries):
+                if idx > 0:
+                    txt.insert("end", "─" * 58 + "\n", "sep")
+                txt.insert("end", f"{tag}", "ver")
+                if parse_semver(tag) == parse_semver(APP_VERSION):
+                    txt.insert("end", "  (установлена)", "cur")
+                if pub:
+                    txt.insert("end", f"   ·   {pub}", "date")
+                txt.insert("end", "\n")
+                for line in self._clean_md_lines(body):
+                    txt.insert("end", f"{line}\n", "bullet")
+                txt.insert("end", "\n")
+            txt.config(state="disabled")
+            status_lbl.config(text=source_text)
+
+        render(LOCAL_CHANGELOG, "Загрузка с GitHub...")
+
+        def fetch_worker():
+            try:
+                gh_entries = fetch_github_changelog()
+                if gh_entries:
+                    self.root.after(0, lambda: render(gh_entries, "GitHub Releases ✓"))
+                else:
+                    self.root.after(0, lambda: status_lbl.config(text="Встроенная история") if win.winfo_exists() else None)
+            except Exception:
+                self.root.after(0, lambda: status_lbl.config(text="Офлайн-история") if win.winfo_exists() else None)
+
+        threading.Thread(target=fetch_worker, daemon=True).start()
+
+        ftr = tk.Frame(win, bg="#0d1326", pady=8)
+        ftr.pack(fill="x")
+        tk.Button(
+            ftr, text="Закрыть", command=win.destroy, bg="#1e3c72", fg="#ffffff",
+            activebackground="#2a5298", activeforeground="#ffffff", bd=0,
+            font=("Segoe UI Semibold", 9), width=14, pady=4, cursor="hand2"
+        ).pack()
 
     def _finish_update_exit(self):
         if self.mutex:
@@ -1366,8 +1529,13 @@ class PatcherApp:
     def _on_update(self):
         if not self.update_info or self.busy:
             return
-        tag, url = self.update_info
-        if not messagebox.askyesno("Обновление доступно", f"Найдена новая версия {tag} на GitHub.\nСкачать и перезапустить патчер сейчас?"):
+        tag, url, body = self.update_info
+        notes_lines = self._clean_md_lines(body)[:6]
+        notes_preview = ("\n\nЧто нового:\n" + "\n".join(notes_lines)) if notes_lines else ""
+        if not messagebox.askyesno(
+            "Обновление доступно",
+            f"Найдена новая версия {tag} на GitHub.{notes_preview}\n\nСкачать и перезапустить патчер сейчас?",
+        ):
             return
         self._set_busy(True)
         self.progress_val = 0.0
