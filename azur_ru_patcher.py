@@ -20,7 +20,8 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
 APP_VERSION = "0.1.1"
 GITHUB_REPO = "devdipe/azur-promilia-ru-patcher"
-APP_TITLE = f"Azur Promilia — Русификатор (JP PC) v{APP_VERSION}"
+APP_TITLE_PREFIX = "Azur Promilia — Русификатор (JP PC)"
+APP_TITLE = f"{APP_TITLE_PREFIX} v{APP_VERSION}"
 MUTEX_NAME = "Local\\AzurPromilia_RU_Patcher_SingleInstance_v2"
 UNITYCN_KEY = b"z4l23bh5#35h&321"
 UNITYCN_SIG = b"#$manjuuunity*!@"
@@ -994,6 +995,29 @@ def check_github_update():
     return None
 
 
+def _clean_env_for_child() -> dict[str, str]:
+    """Strip PyInstaller _MEI / _PYI variables so a restarted --onefile exe never loads DLLs from a deleted _MEI dir."""
+    env = os.environ.copy()
+    meipass = getattr(sys, "_MEIPASS", None)
+    bad_prefixes = ("_MEI", "_PYI_")
+    bad_exact = {"TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH"}
+    for k in list(env.keys()):
+        if k in bad_exact or k.startswith(bad_prefixes):
+            env.pop(k, None)
+    if "PATH" in env:
+        parts = env["PATH"].split(os.pathsep)
+        clean_parts = []
+        for p in parts:
+            pl = p.lower()
+            if meipass and os.path.normcase(p) == os.path.normcase(meipass):
+                continue
+            if "\\_mei" in pl or "/_mei" in pl:
+                continue
+            clean_parts.append(p)
+        env["PATH"] = os.pathsep.join(clean_parts)
+    return env
+
+
 def download_and_apply_update(download_url: str, progress_cb):
     if not getattr(sys, "frozen", False):
         raise RuntimeError("Автообновление работает только в собранном .exe файле.")
@@ -1014,21 +1038,66 @@ def download_and_apply_update(download_url: str, progress_cb):
                     pct = min(99, int(done * 100 / total))
                     progress_cb(pct, f"Скачивание обновления... {done / 1048576:.1f} / {total / 1048576:.1f} МБ")
     progress_cb(100, "Перезапуск обновлённого патчера...")
+    pid = os.getpid()
     bat_path = Path(tempfile.gettempdir()) / "azur_ru_patcher_update.bat"
     bat_content = (
         "@echo off\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
+        "chcp 65001 >nul\r\n"
+        'set "_MEIPASS="\r\n'
+        'set "_MEIPASS2="\r\n'
+        'set "_PYI_APPLICATION_HOME_DIR="\r\n'
+        'set "_PYI_ARCHIVE_FILE="\r\n'
+        'set "_PYI_PARENT_PROCESS_LEVEL="\r\n'
+        'set "_PYI_SPLASH_IPC="\r\n'
+        'set "TCL_LIBRARY="\r\n'
+        'set "TK_LIBRARY="\r\n'
+        'set "PYTHONHOME="\r\n'
+        'set "PYTHONPATH="\r\n'
+        ":waitpid\r\n"
+        f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul\r\n'
+        "if not errorlevel 1 (\r\n"
+        "  timeout /t 1 /nobreak >nul\r\n"
+        "  goto waitpid\r\n"
+        ")\r\n"
+        "set /a tries=0\r\n"
         ":retry\r\n"
         f'move /y "{new_exe}" "{cur_exe}" >nul 2>&1\r\n'
         "if errorlevel 1 (\r\n"
+        "  set /a tries+=1\r\n"
+        "  if %tries% GEQ 20 goto launch\r\n"
         "  timeout /t 1 /nobreak >nul\r\n"
         "  goto retry\r\n"
         ")\r\n"
-        f'start "" "{cur_exe}"\r\n'
+        ":launch\r\n"
+        f'explorer.exe "{cur_exe}"\r\n'
         'del "%~f0"\r\n'
     )
     bat_path.write_text(bat_content, encoding="utf-8")
-    subprocess.Popen(["cmd", "/c", str(bat_path)], creationflags=0x08000000)
+    subprocess.Popen(
+        ["cmd", "/c", str(bat_path)],
+        env=_clean_env_for_child(),
+        creationflags=0x08000000 | 0x00000200,  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        close_fds=True,
+    )
+
+
+def _find_existing_patcher_hwnd() -> int:
+    user32 = ctypes.windll.user32
+    found = [0]
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def enum_cb(hwnd, _lparam):
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if buf.value.startswith(APP_TITLE_PREFIX):
+                found[0] = hwnd
+                return False
+        return True
+
+    user32.EnumWindows(enum_cb, 0)
+    return found[0]
 
 
 def ensure_single_instance():
@@ -1036,7 +1105,7 @@ def ensure_single_instance():
     user32 = ctypes.windll.user32
     mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
     if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-        hwnd = user32.FindWindowW(None, APP_TITLE)
+        hwnd = _find_existing_patcher_hwnd() or user32.FindWindowW(None, APP_TITLE)
         if hwnd:
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
             user32.SetForegroundWindow(hwnd)
@@ -1044,18 +1113,35 @@ def ensure_single_instance():
     return mutex
 
 
+def enable_dark_titlebar(root: tk.Tk):
+    """Enable native Windows 11/10 dark title bar while keeping full native taskbar & minimize behavior."""
+    try:
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        if not hwnd:
+            hwnd = root.winfo_id()
+        val = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 1903+)
+            res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd), ctypes.c_uint(attr), ctypes.byref(val), ctypes.sizeof(val)
+            )
+            if res == 0:
+                break
+    except Exception:
+        pass
+
+
 class PatcherApp:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, mutex=None):
         self.root = root
+        self.mutex = mutex
         self.W, self.H = 680, 460
         root.title(APP_TITLE)
-        root.geometry(f"{self.W}x{self.H}")
+        root.configure(bg="#0d1326")
         root.resizable(False, False)
-        root.overrideredirect(True)
         self._center_window()
+        enable_dark_titlebar(root)
 
-        self.drag_x = 0
-        self.drag_y = 0
         self.busy = False
         self.progress_val = 0.0
         self.target_progress = 0.0
@@ -1066,32 +1152,9 @@ class PatcherApp:
 
         self._build_background()
         self._build_ui()
-        self.root.after(10, self._setup_taskbar_window)
         self._refresh_status()
         self._start_update_check()
         self._animate()
-
-    def _setup_taskbar_window(self):
-        """Ensure borderless window always appears in Windows taskbar & Alt+Tab and restores cleanly."""
-        try:
-            GWL_EXSTYLE = -20
-            GWL_STYLE = -16
-            WS_EX_APPWINDOW = 0x00040000
-            WS_EX_TOOLWINDOW = 0x00000080
-            WS_MINIMIZEBOX = 0x00020000
-            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
-            if not hwnd:
-                hwnd = self.root.winfo_id()
-            self._hwnd = hwnd
-            ex_style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            ex_style = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
-            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style)
-            style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_STYLE)
-            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_MINIMIZEBOX)
-            self.root.wm_withdraw()
-            self.root.after(10, self.root.wm_deiconify)
-        except Exception:
-            self._hwnd = None
 
     def _center_window(self):
         sw = self.root.winfo_screenwidth()
@@ -1125,10 +1188,6 @@ class PatcherApp:
             self.canvas.create_text(cx, cy, text="✦", fill="#f0d38c", font=("Segoe UI", 10, "bold"))
 
     def _build_ui(self):
-        drag_bar = self.canvas.create_rectangle(17, 17, self.W - 80, 62, fill="", outline="")
-        self.canvas.tag_bind(drag_bar, "<Button-1>", self._start_drag)
-        self.canvas.tag_bind(drag_bar, "<B1-Motion>", self._on_drag)
-
         self.canvas.create_text(
             42, 40, anchor="w", text=f"✦  AZUR PROMILIA  ·  РУСИФИКАТОР (JP PC)  v{APP_VERSION}",
             fill="#f5e7c4", font=("Segoe UI Semibold", 11)
@@ -1141,17 +1200,6 @@ class PatcherApp:
             font=("Segoe UI Semibold", 8), cursor="hand2"
         )
         self.update_btn_win = None
-
-        btn_min = tk.Button(
-            self.root, text="—", command=self._minimize, bg="#162447", fg="#cfe8ff",
-            activebackground="#233a6e", activeforeground="#ffffff", bd=0, font=("Segoe UI", 10, "bold"), cursor="hand2"
-        )
-        btn_close = tk.Button(
-            self.root, text="✕", command=self.root.destroy, bg="#162447", fg="#ffb3b3",
-            activebackground="#a8324a", activeforeground="#ffffff", bd=0, font=("Segoe UI", 10, "bold"), cursor="hand2"
-        )
-        self.canvas.create_window(self.W - 68, 40, window=btn_min, width=28, height=24)
-        self.canvas.create_window(self.W - 36, 40, window=btn_close, width=28, height=24)
 
         self.canvas.create_text(
             self.W // 2, 88, text="Полный перевод диалогов и интерфейса + шрифты Segoe UI",
@@ -1219,21 +1267,6 @@ class PatcherApp:
     def _refresh_status(self):
         text, color, _ = detect_patch_status(self.path_var.get().strip())
         self.canvas.itemconfig(self.patch_badge_id, text=text, fill=color)
-
-    def _start_drag(self, event):
-        self.drag_x = event.x
-        self.drag_y = event.y
-
-    def _on_drag(self, event):
-        x = self.root.winfo_x() + (event.x - self.drag_x)
-        y = self.root.winfo_y() + (event.y - self.drag_y)
-        self.root.geometry(f"+{x}+{y}")
-
-    def _minimize(self):
-        if getattr(self, "_hwnd", None):
-            ctypes.windll.user32.ShowWindow(self._hwnd, 6)  # SW_MINIMIZE
-        else:
-            self.root.iconify()
 
     def _browse(self):
         d = filedialog.askdirectory(title="Выберите папку игры AZUPRO_JP")
@@ -1315,7 +1348,16 @@ class PatcherApp:
         self.update_info = (tag, url)
         self.btn_update.config(text=f"⬇ Обновить до {tag}")
         if self.update_btn_win is None:
-            self.update_btn_win = self.canvas.create_window(self.W - 154, 40, window=self.btn_update, width=128, height=24)
+            self.update_btn_win = self.canvas.create_window(self.W - 104, 40, window=self.btn_update, width=136, height=24)
+
+    def _finish_update_exit(self):
+        if self.mutex:
+            try:
+                ctypes.windll.kernel32.CloseHandle(self.mutex)
+            except Exception:
+                pass
+            self.mutex = None
+        self.root.destroy()
 
     def _on_update(self):
         if not self.update_info or self.busy:
@@ -1330,7 +1372,7 @@ class PatcherApp:
         def worker():
             try:
                 download_and_apply_update(url, self._set_progress)
-                self.root.after(300, self.root.destroy)
+                self.root.after(200, self._finish_update_exit)
             except Exception as ex:
                 msg = str(ex)
                 self.root.after(0, lambda: (self._apply_progress_ui(0, f"Ошибка обновления: {msg[:60]}"), messagebox.showerror("Ошибка обновления", msg), self._set_busy(False)))
@@ -1345,9 +1387,9 @@ class PatcherApp:
 
 
 def main():
-    _mutex = ensure_single_instance()
+    mutex = ensure_single_instance()
     root = tk.Tk()
-    PatcherApp(root)
+    PatcherApp(root, mutex=mutex)
     root.mainloop()
 
 
