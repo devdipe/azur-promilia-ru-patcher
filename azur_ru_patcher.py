@@ -1053,9 +1053,9 @@ LOCAL_CHANGELOG = [
     (
         "v0.1.3",
         "2026-11-29",
-        "• Добавлены кнопки «▶ Запустить игру» и «🚀 Открыть лаунчер» прямо в окне патчера.\n"
-        "• Умная проверка перед запуском: если игра обновилась через лаунчер и снесла перевод, патчер предложит переустановить русский в 1 клик перед стартом.\n"
-        "• Полноценная работа в системном трее Windows (справа у часов): закрытие окна сворачивает приложение в трей, а через меню трея можно открыть окно, запустить игру/лаунчер или полностью выйти.\n"
+        "• Добавлена кнопка «▶ Запустить игру (через лаунчер)» для правильного запуска через официальный лаунчер Yostar.\n"
+        "• Умная проверка перед запуском: если игра обновилась и снесла перевод, патчер предложит переустановить русский в 1 клик перед открытием лаунчера.\n"
+        "• Полноценная работа в системном трее Windows (справа у часов): закрытие окна сворачивает приложение в трей, а через меню трея можно открыть окно, запустить лаунчер или полностью выйти.\n"
         "• Добавлена фирменная иконка приложения с героиней в стиле Azur Promilia (в .exe, окне, панели задач и трее).",
     ),
     (
@@ -1308,8 +1308,7 @@ class PatcherApp:
             tray_img = Image.open(png_p).convert("RGBA").resize((64, 64), Image.LANCZOS) if png_p.is_file() else Image.new("RGBA", (64, 64), (29, 111, 165, 255))
             menu = pystray.Menu(
                 pystray.MenuItem("Открыть окно", lambda _icon, _item: self.root.after(0, self._restore_from_tray), default=True),
-                pystray.MenuItem("▶ Запустить игру", lambda _icon, _item: self.root.after(0, self._on_launch_game)),
-                pystray.MenuItem("🚀 Открыть лаунчер", lambda _icon, _item: self.root.after(0, self._on_launch_launcher)),
+                pystray.MenuItem("▶ Запустить игру (лаунчер)", lambda _icon, _item: self.root.after(0, self._on_launch_launcher)),
                 pystray.MenuItem("📋 История изменений", lambda _icon, _item: self.root.after(0, lambda: (self._restore_from_tray(), self._open_changelog()))),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Выход", lambda _icon, _item: self.root.after(0, self._quit_app)),
@@ -1467,21 +1466,15 @@ class PatcherApp:
         self.canvas.create_window(205, 366, window=self.btn_install, width=290, height=40)
         self.canvas.create_window(500, 366, window=self.btn_rollback, width=260, height=40)
 
-        self.btn_play = tk.Button(
-            self.root, text="▶  Запустить игру", command=self._on_launch_game,
+        self.btn_launcher = tk.Button(
+            self.root, text="▶  Запустить игру (через лаунчер Yostar)", command=self._on_launch_launcher,
             bg="#0f766e", fg="#ffffff", activebackground="#0d9488", activeforeground="#ffffff",
             bd=0, font=("Segoe UI Semibold", 11), cursor="hand2"
         )
-        self.btn_launcher = tk.Button(
-            self.root, text="🚀  Открыть лаунчер", command=self._on_launch_launcher,
-            bg="#312e81", fg="#e0e7ff", activebackground="#4338ca", activeforeground="#ffffff",
-            bd=0, font=("Segoe UI Semibold", 10), cursor="hand2"
-        )
-        self.canvas.create_window(205, 420, window=self.btn_play, width=290, height=40)
-        self.canvas.create_window(500, 420, window=self.btn_launcher, width=260, height=40)
+        self.canvas.create_window(self.W // 2, 420, window=self.btn_launcher, width=560, height=40)
 
         self.chk_min = tk.Checkbutton(
-            self.root, text="Сворачивать в трей после запуска игры", variable=self.minimize_on_launch,
+            self.root, text="Сворачивать в трей после запуска лаунчера", variable=self.minimize_on_launch,
             bg="#0d1326", fg="#a8c7e8", selectcolor="#162447", activebackground="#0d1326",
             activeforeground="#ffffff", bd=0, highlightthickness=0, font=("Segoe UI", 8), cursor="hand2"
         )
@@ -1535,7 +1528,6 @@ class PatcherApp:
         self.btn_install.config(state=st)
         self.btn_rollback.config(state=st)
         self.btn_browse.config(state=st)
-        self.btn_play.config(state=st)
         self.btn_launcher.config(state=st)
 
     def _run_worker(self, fn, done_title: str, on_success=None):
@@ -1697,50 +1689,6 @@ class PatcherApp:
     def _finish_update_exit(self):
         self._quit_app()
 
-    def _on_launch_game(self):
-        if self.busy:
-            return
-        path_str = self.path_var.get().strip()
-        if not path_str or not Path(path_str).is_dir():
-            self._restore_from_tray()
-            messagebox.showwarning("Путь не указан", "Укажите папку с игрой (AZUPRO_JP).")
-            return
-        game_exe = Path(path_str) / "AzurPromiliaJP.exe"
-        if not game_exe.is_file():
-            self._restore_from_tray()
-            messagebox.showwarning("Файл не найден", f"Не найден файл игры:\n{game_exe}")
-            return
-        if is_game_running():
-            self._restore_from_tray()
-            messagebox.showinfo("Игра уже запущена", "AzurPromiliaJP.exe уже работает.")
-            return
-
-        def do_launch():
-            try:
-                launch_exe_windows(game_exe)
-                self._apply_progress_ui(100, "Игра запущена! Приятной игры ✦")
-                if self.minimize_on_launch.get():
-                    self.root.after(600, self._hide_to_tray)
-            except Exception as ex:
-                self._restore_from_tray()
-                messagebox.showerror("Ошибка запуска игры", str(ex))
-
-        _, _, is_installed = detect_patch_status(path_str)
-        if not is_installed:
-            self._restore_from_tray()
-            ans = messagebox.askyesnocancel(
-                "Русский патч не установлен",
-                "Русский перевод сейчас не установлен (возможно, игра обновилась через лаунчер).\n\n"
-                "• Да — установить русский перевод и сразу запустить игру\n"
-                "• Нет — запустить игру как есть (JP)",
-            )
-            if ans is None:
-                return
-            if ans:
-                self._run_worker(install_russian_patch, "Установка завершена", on_success=do_launch)
-                return
-        do_launch()
-
     def _on_launch_launcher(self):
         if self.busy:
             return
@@ -1759,12 +1707,33 @@ class PatcherApp:
             cfg = load_user_config()
             cfg["launcher_exe"] = str(launcher_exe)
             save_user_config(cfg)
-        try:
-            launch_exe_windows(launcher_exe)
-            self._apply_progress_ui(0, f"Лаунчер запущен ({launcher_exe.name}).")
-        except Exception as ex:
-            self._restore_from_tray()
-            messagebox.showerror("Ошибка запуска лаунчера", str(ex))
+
+        def do_launch():
+            try:
+                launch_exe_windows(launcher_exe)
+                self._apply_progress_ui(100, f"Лаунчер запущен ({launcher_exe.name}) ✦")
+                if self.minimize_on_launch.get():
+                    self.root.after(600, self._hide_to_tray)
+            except Exception as ex:
+                self._restore_from_tray()
+                messagebox.showerror("Ошибка запуска лаунчера", str(ex))
+
+        if path_str and Path(path_str).is_dir():
+            _, _, is_installed = detect_patch_status(path_str)
+            if not is_installed:
+                self._restore_from_tray()
+                ans = messagebox.askyesnocancel(
+                    "Русский патч не установлен",
+                    "Русский перевод сейчас не установлен (возможно, игра обновилась).\n\n"
+                    "• Да — установить русский перевод и затем открыть лаунчер\n"
+                    "• Нет — просто открыть лаунчер (например, чтобы сначала обновить игру)",
+                )
+                if ans is None:
+                    return
+                if ans:
+                    self._run_worker(install_russian_patch, "Установка завершена", on_success=do_launch)
+                    return
+        do_launch()
 
     def _on_update(self):
         if not self.update_info or self.busy:
