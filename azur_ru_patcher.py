@@ -1,0 +1,1355 @@
+import ctypes
+import gzip
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+import urllib.request
+from pathlib import Path
+from tkinter import filedialog, messagebox
+
+import lz4.block
+from Crypto.Cipher import AES
+from PIL import Image, ImageDraw, ImageEnhance, ImageTk
+
+APP_VERSION = "0.1.0"
+GITHUB_REPO = "devdipe/azur-promilia-ru-patcher"
+APP_TITLE = f"Azur Promilia — Русификатор (JP PC) v{APP_VERSION}"
+MUTEX_NAME = "Local\\AzurPromilia_RU_Patcher_SingleInstance_v2"
+UNITYCN_KEY = b"z4l23bh5#35h&321"
+UNITYCN_SIG = b"#$manjuuunity*!@"
+STATIC_UI_CAB_NAME = "CAB-d373fa6fedc5b221683a433ac01d8eb0"
+
+
+def resource_path(rel: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).parent / "exe_assets"))
+    return base / rel
+
+
+def align4(n: int) -> int:
+    return (n + 3) & ~3
+
+
+def align8(n: int) -> int:
+    return (n + 7) & ~7
+
+
+def fnv1a64(data: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for b in data:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def xor_mmap(buf: bytearray, file_start_offset: int, key4096: bytes):
+    """C-speed page-wise XOR (~0.5s for 103 MB, bit-exact)."""
+    n = len(buf)
+    i = 0
+    while i < n:
+        pos = file_start_offset + i
+        page_off = pos & 0xFFF
+        take = min(4096 - page_off, n - i)
+        shift = key4096[(pos >> 12) & 0xFF]
+        kstart = (page_off + shift) & 0xFFF
+        if kstart + take <= 4096:
+            mask = key4096[kstart : kstart + take]
+        else:
+            p1 = 4096 - kstart
+            mask = key4096[kstart:] + key4096[: take - p1]
+        a = int.from_bytes(buf[i : i + take], "little")
+        b = int.from_bytes(mask, "little")
+        buf[i : i + take] = (a ^ b).to_bytes(take, "little")
+        i += take
+
+
+def aes_ecb_encrypt16(key: bytes, block: bytes) -> bytes:
+    return AES.new(key, AES.MODE_ECB).encrypt(block)
+
+
+def xor16(a: bytes, b: bytes) -> bytes:
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+class UnityCnCipher:
+    def __init__(self, info_bytes: bytes, info_key: bytes):
+        dec16 = xor16(aes_ecb_encrypt16(UNITYCN_KEY, info_key), info_bytes)
+        self.index = [0] * 16
+        self.inv_index = [0] * 16
+        for i in range(8):
+            self.index[2 * i] = dec16[i] >> 4
+            self.index[2 * i + 1] = dec16[i] & 0xF
+        for i in range(16):
+            self.inv_index[self.index[i]] = i
+        self.S = [0] * 16
+        for i in range(4):
+            b0, b1 = dec16[8 + 2 * i], dec16[8 + 2 * i + 1]
+            self.S[0 + i] = b0 >> 4
+            self.S[4 + i] = b0 & 0xF
+            self.S[8 + i] = b1 >> 4
+            self.S[12 + i] = b1 & 0xF
+
+    def _r9(self, idx: int) -> int:
+        S = self.S
+        return (S[12 + ((idx >> 6) & 3)] + S[8 + ((idx >> 4) & 3)] + S[4 + ((idx >> 2) & 3)] + S[idx & 3]) & 0xFF
+
+    def decrypt_block_inplace(self, buf: bytearray, block_index: int):
+        p = 0
+        seq = block_index
+        n = len(buf)
+        idx_t = self.index
+        while p < n:
+            bi = seq
+            seq += 1
+            b = buf[p]
+            r9 = self._r9(bi)
+            token = (((idx_t[b >> 4] - r9) & 0xF) << 4) | ((idx_t[b & 0xF] - r9) & 0xF)
+            buf[p] = token
+            p += 1
+            bi += 1
+            lit_len = token >> 4
+            if lit_len == 15:
+                while p < n:
+                    b = buf[p]
+                    r9 = self._r9(bi)
+                    extra = (((idx_t[b >> 4] - r9) & 0xF) << 4) | ((idx_t[b & 0xF] - r9) & 0xF)
+                    buf[p] = extra
+                    p += 1
+                    bi += 1
+                    lit_len += extra
+                    if extra != 255:
+                        break
+            p += lit_len
+            if p >= n:
+                break
+            for _ in range(2):
+                b = buf[p]
+                r9 = self._r9(bi)
+                buf[p] = (((idx_t[b >> 4] - r9) & 0xF) << 4) | ((idx_t[b & 0xF] - r9) & 0xF)
+                p += 1
+                bi += 1
+            if (token & 0xF) == 15:
+                while p < n:
+                    b = buf[p]
+                    r9 = self._r9(bi)
+                    extra = (((idx_t[b >> 4] - r9) & 0xF) << 4) | ((idx_t[b & 0xF] - r9) & 0xF)
+                    buf[p] = extra
+                    p += 1
+                    bi += 1
+                    if extra != 255:
+                        break
+
+    def encrypt_block_inplace(self, buf: bytearray, block_index: int):
+        p = 0
+        seq = block_index
+        n = len(buf)
+        inv = self.inv_index
+        while p < n:
+            bi = seq
+            seq += 1
+            token = buf[p]
+            r9 = self._r9(bi)
+            buf[p] = (inv[((token >> 4) + r9) & 0xF] << 4) | inv[((token & 0xF) + r9) & 0xF]
+            p += 1
+            bi += 1
+            lit_len = token >> 4
+            if lit_len == 15:
+                while p < n:
+                    extra = buf[p]
+                    r9 = self._r9(bi)
+                    buf[p] = (inv[((extra >> 4) + r9) & 0xF] << 4) | inv[((extra & 0xF) + r9) & 0xF]
+                    p += 1
+                    bi += 1
+                    lit_len += extra
+                    if extra != 255:
+                        break
+            p += lit_len
+            if p >= n:
+                break
+            for _ in range(2):
+                val = buf[p]
+                r9 = self._r9(bi)
+                buf[p] = (inv[((val >> 4) + r9) & 0xF] << 4) | inv[((val & 0xF) + r9) & 0xF]
+                p += 1
+                bi += 1
+            if (token & 0xF) == 15:
+                while p < n:
+                    extra = buf[p]
+                    r9 = self._r9(bi)
+                    buf[p] = (inv[((extra >> 4) + r9) & 0xF] << 4) | inv[((extra & 0xF) + r9) & 0xF]
+                    p += 1
+                    bi += 1
+                    if extra != 255:
+                        break
+
+
+class UnityCnBundle:
+    def __init__(self, sub: bytes):
+        self.sub = sub
+        o = 0
+
+        def read_cstr():
+            nonlocal o
+            e = sub.index(0, o)
+            s = sub[o:e].decode("utf-8", errors="ignore")
+            o = e + 1
+            return s
+
+        self.sig = read_cstr()
+        self.ver = struct.unpack_from(">I", sub, o)[0]
+        o += 4
+        self.pver = read_cstr()
+        self.ever = read_cstr()
+        self.fsize_off = o
+        self.fsize = struct.unpack_from(">q", sub, o)[0]
+        o += 8
+        self.cinfo_off = o
+        self.cinfo, self.uinfo, self.flags = struct.unpack_from(">III", sub, o)
+        o += 12
+        if self.ver >= 7:
+            o = (o + 15) & ~15
+        info_bytes = sub[o : o + 16]
+        info_key = sub[o + 16 : o + 32]
+        sig_bytes = sub[o + 33 : o + 49]
+        sig_key = sub[o + 49 : o + 65]
+        if xor16(aes_ecb_encrypt16(UNITYCN_KEY, sig_key), sig_bytes) != UNITYCN_SIG:
+            raise ValueError("Invalid UnityCN signature")
+        self.cipher = UnityCnCipher(info_bytes, info_key)
+        self.blocks_info_off = (o + 65 + 15) & ~15
+        self.header_prefix = sub[: self.blocks_info_off]
+        bi = lz4.block.decompress(
+            sub[self.blocks_info_off : self.blocks_info_off + self.cinfo],
+            uncompressed_size=self.uinfo,
+        )
+        self.data_start = (self.blocks_info_off + self.cinfo + 15) & ~15
+        self.data_hash = bi[:16]
+        bp = 16
+        b_count = struct.unpack_from(">i", bi, bp)[0]
+        bp += 4
+        self.blocks = []
+        cur_off = self.data_start
+        for i in range(b_count):
+            u_sz, c_sz, b_fl = struct.unpack_from(">IIH", bi, bp)
+            self.blocks.append({"index": i, "uSize": u_sz, "cSize": c_sz, "flags": b_fl, "fileOff": cur_off})
+            cur_off += c_sz
+            bp += 10
+        d_count = struct.unpack_from(">i", bi, bp)[0]
+        bp += 4
+        self.dirs = []
+        for _ in range(d_count):
+            d_off, d_sz, d_fl = struct.unpack_from(">qqI", bi, bp)
+            bp += 20
+            end = bi.index(0, bp)
+            d_name = bi[bp:end].decode("utf-8", errors="ignore")
+            bp = end + 1
+            self.dirs.append({"off": d_off, "size": d_sz, "flags": d_fl, "name": d_name})
+
+    def read_all(self) -> bytes:
+        chunks = []
+        for i, blk in enumerate(self.blocks):
+            cbuf = bytearray(self.sub[blk["fileOff"] : blk["fileOff"] + blk["cSize"]])
+            if blk["flags"] & 0x100:
+                self.cipher.decrypt_block_inplace(cbuf, i)
+            ct = blk["flags"] & 0x3F
+            if ct == 0:
+                chunks.append(bytes(cbuf))
+            else:
+                chunks.append(lz4.block.decompress(bytes(cbuf), uncompressed_size=blk["uSize"]))
+        return b"".join(chunks)
+
+
+def lz4_compress_exact(src: bytes, target_size: int) -> bytes:
+    full = lz4.block.compress(src, mode="high_compression", compression=9, store_size=False)
+    if len(full) == target_size:
+        return full
+    if len(full) > target_size:
+        full = lz4.block.compress(src, mode="high_compression", compression=12, store_size=False)
+        if len(full) == target_size:
+            return full
+        if len(full) > target_size:
+            raise ValueError(f"Min compressed {len(full)} > target {target_size}")
+
+    seqs = []
+    sp = 0
+    dp = 0
+    n = len(full)
+    while sp < n:
+        tok = full[sp]
+        sp += 1
+        lit_len = tok >> 4
+        if lit_len == 15:
+            while True:
+                b = full[sp]
+                sp += 1
+                lit_len += b
+                if b != 255:
+                    break
+        lit_start = dp
+        sp += lit_len
+        dp += lit_len
+        if sp >= n:
+            break
+        m_off = full[sp] | (full[sp + 1] << 8)
+        sp += 2
+        m_len = (tok & 0xF) + 4
+        if (tok & 0xF) == 15:
+            while True:
+                b = full[sp]
+                sp += 1
+                m_len += b
+                if b != 255:
+                    break
+        seqs.append([lit_start, lit_len, m_off, m_len])
+        dp += m_len
+
+    def _extra_len(v):
+        return 0 if v < 15 else ((v - 15) // 255) + 1
+
+    def seq_encoded_len(seq_list, tail_start):
+        total = 0
+        for _, ll, _, ml in seq_list:
+            total += 1 + _extra_len(ll) + ll + 2 + _extra_len(ml - 4)
+        tl = len(src) - tail_start
+        total += 1 + _extra_len(tl) + tl
+        return total
+
+    def encode_seqs(seq_list, tail_start):
+        out = bytearray()
+        for ls, ll, mo, ml in seq_list:
+            ml_code = ml - 4
+            out.append(((min(ll, 15)) << 4) | min(ml_code, 15))
+            if ll >= 15:
+                r = ll - 15
+                while r >= 255:
+                    out.append(255)
+                    r -= 255
+                out.append(r)
+            out.extend(src[ls : ls + ll])
+            out.append(mo & 0xFF)
+            out.append((mo >> 8) & 0xFF)
+            if ml_code >= 15:
+                r = ml_code - 15
+                while r >= 255:
+                    out.append(255)
+                    r -= 255
+                out.append(r)
+        tl = len(src) - tail_start
+        out.append(min(tl, 15) << 4)
+        if tl >= 15:
+            r = tl - 15
+            while r >= 255:
+                out.append(255)
+                r -= 255
+            out.append(r)
+        out.extend(src[tail_start:])
+        return bytes(out)
+
+    def tail_for(k):
+        if k == 0:
+            return 0
+        ls, ll, _, ml = seqs[k - 1]
+        return ls + ll + ml
+
+    lo, hi = 0, len(seqs)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if seq_encoded_len(seqs[:mid], tail_for(mid)) <= target_size:
+            hi = mid
+        else:
+            lo = mid + 1
+
+    use_seqs = [list(s) for s in seqs[:lo]]
+    tail_start = tail_for(lo)
+    cur_len = seq_encoded_len(use_seqs, tail_start)
+
+    if use_seqs and cur_len < target_size:
+        while use_seqs[-1][3] > 4 and cur_len < target_size:
+            old_ml = use_seqs[-1][3]
+            old_tl = len(src) - tail_start
+            new_ml = old_ml - 1
+            new_tl = old_tl + 1
+            delta = (_extra_len(new_ml - 4) - _extra_len(old_ml - 4)) + (_extra_len(new_tl) - _extra_len(old_tl)) + 1
+            if cur_len + delta <= target_size:
+                use_seqs[-1][3] = new_ml
+                tail_start -= 1
+                cur_len += delta
+            else:
+                break
+        for j in range(len(use_seqs) - 2, -1, -1):
+            while use_seqs[j][3] > 4 and cur_len < target_size:
+                old_ml = use_seqs[j][3]
+                old_ll = use_seqs[j + 1][1]
+                new_ml = old_ml - 1
+                new_ll = old_ll + 1
+                delta = (_extra_len(new_ml - 4) - _extra_len(old_ml - 4)) + (_extra_len(new_ll) - _extra_len(old_ll)) + 1
+                if cur_len + delta <= target_size:
+                    use_seqs[j][3] = new_ml
+                    use_seqs[j + 1][0] -= 1
+                    use_seqs[j + 1][1] = new_ll
+                    cur_len += delta
+                else:
+                    break
+
+    cur = encode_seqs(use_seqs, tail_start)
+    if len(cur) != target_size:
+        raise ValueError(f"Could not hit exact size {target_size} (got {len(cur)})")
+    if lz4.block.decompress(cur, uncompressed_size=len(src)) != src:
+        raise ValueError("Exact LZ4 round-trip mismatch")
+    return cur
+
+
+def is_game_running() -> bool:
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FI", "IMAGENAME eq AzurPromiliaJP.exe"],
+            creationflags=0x08000000,
+            text=True,
+            errors="ignore",
+        )
+        return "AzurPromiliaJP.exe" in out
+    except Exception:
+        return False
+
+
+def auto_detect_game_dir() -> str:
+    candidates = [
+        r"C:\Games\YostarGames\AZUPRO_JP",
+        r"D:\Games\YostarGames\AZUPRO_JP",
+        r"E:\Games\YostarGames\AZUPRO_JP",
+        r"C:\Program Files\YostarGames\AZUPRO_JP",
+        r"C:\YostarGames\AZUPRO_JP",
+        r"D:\YostarGames\AZUPRO_JP",
+    ]
+    for c in candidates:
+        if (Path(c) / "AzurPromiliaJP_Data").is_dir():
+            return c
+    return ""
+
+
+def find_vstring_bundle(game_data: Path, key4096: bytes) -> Path | None:
+    search_dirs = [
+        game_data / ".res" / "raw_base_package" / "BundleFiles",
+        game_data / "StreamingAssets" / ".res" / "raw_base_package",
+    ]
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.r"), key=lambda x: x.stat().st_size, reverse=True):
+            if f.stat().st_size < 50_000_000:
+                continue
+            try:
+                with f.open("rb") as fp:
+                    fp.seek(4120)
+                    h1 = bytearray(fp.read(24))
+                xor_mmap(h1, 4120, key4096)
+                _, hash_start = struct.unpack_from("<II", h1, 0)
+                if hash_start == 4120:
+                    return f
+            except Exception:
+                continue
+    return None
+
+
+def find_static_ui_bundle(game_data: Path):
+    search_dirs = [
+        game_data / ".res" / "default_package" / "BundleFiles",
+        game_data / "StreamingAssets" / ".res" / "default_package",
+    ]
+    magic = b"UnityFS\x00"
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        files = [f for f in d.glob("*.r") if 1_000_000 <= f.stat().st_size <= 20_000_000]
+        for f in files:
+            buf = f.read_bytes()
+            pos = 0
+            while pos + 8 <= len(buf):
+                off = buf.find(magic, pos)
+                if off < 0:
+                    break
+                pos = off + 8
+                try:
+                    b = UnityCnBundle(buf[off:])
+                    if len(b.dirs) == 1 and b.dirs[0]["name"] == STATIC_UI_CAB_NAME:
+                        return f, off, b.fsize
+                except Exception:
+                    continue
+    return None
+
+
+def detect_patch_status(game_dir_str: str) -> tuple[str, str, bool]:
+    """Returns (label_text, color_hex, has_backups)."""
+    if not game_dir_str:
+        return ("✕ Папка игры не указана", "#f87171", False)
+    gd = Path(game_dir_str) / "AzurPromiliaJP_Data"
+    if not gd.is_dir():
+        return ("✕ В этой папке нет AzurPromiliaJP_Data", "#f87171", False)
+    bak_dir = gd / "_ENPatchBackup"
+    state_file = bak_dir / "_ru_patch_state.json"
+    baks = list(bak_dir.glob("*.original")) if bak_dir.is_dir() else []
+    has_baks = len(baks) > 0
+
+    if state_file.is_file():
+        try:
+            st = json.loads(state_file.read_text(encoding="utf-8"))
+            if st.get("installed"):
+                return (f"● Патч установлен (RU · файлов: {len(st.get('files', []))})", "#4ade80", has_baks)
+        except Exception:
+            pass
+
+    # Heuristic check even if state file is missing: compare VStringPool size vs .original
+    if has_baks:
+        for b in baks:
+            orig_name = b.name[:-9]
+            if orig_name.endswith(".r") and b.stat().st_size > 50_000_000:
+                matches = [p for p in gd.rglob(orig_name) if "_ENPatchBackup" not in p.parts]
+                if matches and matches[0].stat().st_size != b.stat().st_size:
+                    return ("● Патч установлен (RU · обнаружен по файлам)", "#4ade80", True)
+
+    return ("○ Оригинал (JP) — русский патч не установлен", "#fbbf24", has_baks)
+
+
+def patch_static_pkg_fonts(target: Path, backup: Path, ttf_reg: bytes, ttf_bold: bytes):
+    if not target.is_file():
+        return False
+    if not backup.is_file():
+        shutil.copy2(target, backup)
+    out = bytearray(backup.read_bytes())
+    b = UnityCnBundle(bytes(out))
+    orig_sf = b.read_all()
+    sf = bytearray(orig_sf)
+
+    pos_otto = 0
+    swapped = 0
+    while True:
+        pos_otto = sf.find(b"OTTO", pos_otto)
+        if pos_otto < 0:
+            break
+        data_len = struct.unpack_from("<I", sf, pos_otto - 4)[0]
+        if data_len in (4749472, 6550784) and len(ttf_reg) <= data_len:
+            sf[pos_otto : pos_otto + len(ttf_reg)] = ttf_reg
+            swapped += 1
+        elif data_len in (4781040, 6530232) and len(ttf_bold) <= data_len:
+            sf[pos_otto : pos_otto + len(ttf_bold)] = ttf_bold
+            swapped += 1
+        pos_otto += 4
+    if swapped == 0:
+        return False
+
+    pos = 0
+    for i, blk in enumerate(b.blocks):
+        u_sz = blk["uSize"]
+        if orig_sf[pos : pos + u_sz] != sf[pos : pos + u_sz]:
+            c = bytearray(lz4_compress_exact(bytes(sf[pos : pos + u_sz]), blk["cSize"]))
+            if blk["flags"] & 0x100:
+                b.cipher.encrypt_block_inplace(c, i)
+            out[blk["fileOff"] : blk["fileOff"] + len(c)] = c
+            time.sleep(0)
+        pos += u_sz
+
+    target.write_bytes(out)
+    return True
+
+
+def patch_font_bundle(target: Path, backup: Path, ttf_bytes: bytes):
+    if not target.is_file():
+        return False
+    if not backup.is_file():
+        shutil.copy2(target, backup)
+    orig_buf = backup.read_bytes()
+    b = UnityCnBundle(orig_buf)
+    orig_sf = b.read_all()
+    sf = bytearray(orig_sf)
+    otto_idx = sf.find(b"OTTO")
+    if otto_idx < 4:
+        return False
+    data_len = struct.unpack_from("<I", sf, otto_idx - 4)[0]
+    if len(ttf_bytes) > data_len:
+        return False
+    sf[otto_idx : otto_idx + len(ttf_bytes)] = ttf_bytes
+
+    total_budget = b.fsize - b.data_start
+    chunks = []
+    pos = 0
+    used = 0
+    for i, blk in enumerate(b.blocks):
+        u_sz = blk["uSize"]
+        if orig_sf[pos : pos + u_sz] == sf[pos : pos + u_sz]:
+            c = orig_buf[blk["fileOff"] : blk["fileOff"] + blk["cSize"]]
+        else:
+            c_arr = bytearray(lz4.block.compress(bytes(sf[pos : pos + u_sz]), mode="high_compression", compression=9, store_size=False))
+            b.cipher.encrypt_block_inplace(c_arr, i)
+            c = bytes(c_arr)
+        pos += u_sz
+        chunks.append(c)
+        used += len(c)
+    if used > total_budget:
+        return False
+
+    bi_parts = [b.data_hash, struct.pack(">i", len(b.blocks))]
+    for blk, c in zip(b.blocks, chunks):
+        bi_parts.append(struct.pack(">IIH", blk["uSize"], len(c), blk["flags"]))
+    bi_parts.append(struct.pack(">i", len(b.dirs)))
+    for d in b.dirs:
+        bi_parts.append(struct.pack(">qqI", d["off"], d["size"], d["flags"]) + d["name"].encode("utf-8") + b"\x00")
+    bi_plain = b"".join(bi_parts)
+    bi_comp = lz4.block.compress(bi_plain, mode="high_compression", compression=12, store_size=False)
+
+    new_sub = bytearray(b.fsize)
+    new_sub[: len(b.header_prefix)] = b.header_prefix
+    struct.pack_into(">q", new_sub, b.fsize_off, b.fsize)
+    struct.pack_into(">II", new_sub, b.cinfo_off, len(bi_comp), len(bi_plain))
+    new_sub[b.blocks_info_off : b.blocks_info_off + len(bi_comp)] = bi_comp
+    wp = b.data_start
+    for c in chunks:
+        new_sub[wp : wp + len(c)] = c
+        wp += len(c)
+    target.write_bytes(new_sub)
+    return True
+
+
+def install_russian_patch(game_dir: Path, progress_cb):
+    game_data = game_dir / "AzurPromiliaJP_Data"
+    if not game_data.is_dir():
+        raise RuntimeError("В указанной папке не найдена AzurPromiliaJP_Data!")
+
+    bak_dir = game_data / "_ENPatchBackup"
+    bak_dir.mkdir(parents=True, exist_ok=True)
+    key4096 = resource_path("mmap_key_4096.bin").read_bytes()
+    patched_files: list[dict] = []
+
+    def record_file(target: Path, backup: Path):
+        rel = str(target.relative_to(game_data))
+        patched_files.append({"rel": rel, "backup": backup.name})
+
+    # 1. VStringPool
+    progress_cb(6, "Поиск файла текстов (VStringPool)...")
+    vs_target = find_vstring_bundle(game_data, key4096)
+    if not vs_target:
+        raise RuntimeError("Не удалось найти файл VStringPool (*.r) в папке игры.")
+    vs_bak = bak_dir / f"{vs_target.name}.original"
+    if not vs_bak.is_file():
+        progress_cb(12, "Создание резервной копии VStringPool...")
+        shutil.copy2(vs_target, vs_bak)
+
+    progress_cb(20, "Распаковка русского словаря (76 180 строк)...")
+    raw_rz = gzip.decompress(resource_path("vstring_ru.rzru.gz").read_bytes())
+    assert raw_rz[:4] == b"RZRU"
+    rz_cnt = struct.unpack_from("<I", raw_rz, 4)[0]
+    ru_by_fp = {}
+    p = 8
+    for _ in range(rz_cnt):
+        jp_h, jp_l, tr_l = struct.unpack_from("<QII", raw_rz, p)
+        p += 16
+        ru_by_fp[(jp_h, jp_l)] = raw_rz[p : p + tr_l]
+        p += tr_l
+
+    progress_cb(30, "Расшифровка VStringPool (быстрый режим)...")
+    orig_bytes = vs_bak.read_bytes()
+    orig_size = len(orig_bytes)
+    h1 = bytearray(orig_bytes[4120:4144])
+    xor_mmap(h1, 4120, key4096)
+    hash_bytes, _ = struct.unpack_from("<II", h1, 0)
+    str_sec_off = 4120 + hash_bytes
+    str_buf = bytearray(orig_bytes[str_sec_off:])
+    xor_mmap(str_buf, str_sec_off, key4096)
+    _, _, _, _, count = struct.unpack_from("<IIIII", str_buf, 0)
+    offsets = struct.unpack_from(f"<{count}I", str_buf, 20)
+
+    progress_cb(42, "Сопоставление строк VStringPool...")
+    matched = {}
+    for sid in range(count):
+        o_rel = offsets[sid] - str_sec_off
+        o_len = struct.unpack_from("<i", str_buf, o_rel)[0]
+        if o_len < 0:
+            continue
+        raw_str = bytes(str_buf[o_rel + 4 : o_rel + 4 + o_len])
+        fp = (fnv1a64(raw_str), o_len)
+        if fp in ru_by_fp:
+            matched[sid] = ru_by_fp[fp]
+        if (sid & 0x3FFFF) == 0:
+            time.sleep(0)
+
+    progress_cb(52, f"Упаковка {len(matched):,} русских строк в VStringPool...")
+    matched_ids = sorted(matched.keys())
+    spans = []
+    s = e = matched_ids[0]
+    for sid in matched_ids[1:]:
+        if sid - e <= 4096:
+            e = sid
+        else:
+            if e - s + 1 >= 2:
+                spans.append((s, e))
+            s = e = sid
+    if e - s + 1 >= 2:
+        spans.append((s, e))
+
+    new_str_buf = bytearray(str_buf)
+    appended_chunks = []
+    append_cursor = orig_size
+    for start, end in spans:
+        span_start_abs = offsets[start]
+        span_end_abs = offsets[end + 1] if (end + 1 < count) else orig_size
+        capacity = span_end_abs - span_start_abs
+        chunks = []
+        cursor = span_start_abs
+        used = 0
+        for sid in range(start, end + 1):
+            if sid in matched:
+                payload = matched[sid]
+            else:
+                o_rel = offsets[sid] - str_sec_off
+                o_len = struct.unpack_from("<i", str_buf, o_rel)[0]
+                payload = b"" if o_len < 0 else bytes(str_buf[o_rel + 4 : o_rel + 4 + o_len])
+            rec = struct.pack("<i", len(payload)) + payload
+            if used + len(rec) <= capacity:
+                struct.pack_into("<I", new_str_buf, 20 + sid * 4, cursor)
+                chunks.append(rec)
+                cursor += len(rec)
+                used += len(rec)
+            else:
+                struct.pack_into("<I", new_str_buf, 20 + sid * 4, append_cursor)
+                appended_chunks.append(rec)
+                append_cursor += len(rec)
+        packed = b"".join(chunks)
+        rel_start = span_start_abs - str_sec_off
+        new_str_buf[rel_start : rel_start + len(packed)] = packed
+        if len(packed) < capacity:
+            new_str_buf[rel_start + len(packed) : rel_start + capacity] = b"\x00" * (capacity - len(packed))
+
+    if appended_chunks:
+        new_str_buf.extend(b"".join(appended_chunks))
+    struct.pack_into("<I", new_str_buf, 0, len(new_str_buf))
+    out_buf = bytearray(orig_bytes[:str_sec_off])
+    xor_mmap(new_str_buf, str_sec_off, key4096)
+    out_buf.extend(new_str_buf)
+    vs_target.write_bytes(out_buf)
+    record_file(vs_target, vs_bak)
+
+    # 2. Static UI
+    progress_cb(65, "Патч Static UI (LZ4HC-12)...")
+    try:
+        ui_found = find_static_ui_bundle(game_data)
+        if ui_found:
+            ui_target, sub_off, sub_size = ui_found
+            ui_bak = bak_dir / f"{ui_target.name}.original"
+            if not ui_bak.is_file():
+                shutil.copy2(ui_target, ui_bak)
+            ui_data = json.loads(gzip.decompress(resource_path("static_ui_ru.json.gz").read_bytes()).decode("utf-8"))
+            ru_map = ui_data["ru"]
+            en_map = ui_data["en"]
+
+            orig_ui_buf = ui_bak.read_bytes()
+            bundle = UnityCnBundle(orig_ui_buf[sub_off : sub_off + sub_size])
+            orig_sf = bundle.read_all()
+            marker = orig_sf.find(b"ast_staticTextKeyConfig\x00")
+            if marker >= 32:
+                mb_name_off = marker - 4
+                data_off = mb_name_off - 28
+                obj0_size_off = data_off - 172
+                obj1_start_off = obj0_size_off + 16
+                obj1_orig_start = struct.unpack_from("<Q", orig_sf, obj1_start_off)[0]
+                cur = mb_name_off + 28
+                lang_len = struct.unpack_from("<i", orig_sf, cur)[0]
+                cur += 4
+                lang = orig_sf[cur : cur + lang_len].decode("utf-8")
+                cur = align4(cur + lang_len)
+                ui_count = struct.unpack_from("<i", orig_sf, cur)[0]
+                cur += 4
+                pairs = []
+                for _ in range(ui_count):
+                    kl = struct.unpack_from("<i", orig_sf, cur)[0]
+                    cur += 4
+                    k = orig_sf[cur : cur + kl].decode("utf-8")
+                    cur = align4(cur + kl)
+                    vl = struct.unpack_from("<i", orig_sf, cur)[0]
+                    cur += 4
+                    v = orig_sf[cur : cur + vl].decode("utf-8")
+                    cur = align4(cur + vl)
+                    pairs.append((k, v))
+
+                cands = sorted(
+                    [
+                        (k, len(ru_map[k].encode("utf-8")) - len(en_map.get(k, v).encode("utf-8")))
+                        for k, v in pairs
+                        if k in ru_map
+                    ],
+                    key=lambda x: x[1],
+                )
+                obj1_bytes = orig_sf[data_off + obj1_orig_start :]
+                total_budget = sub_size - bundle.data_start
+
+                def try_build(max_ru):
+                    allowed = {k for k, _ in cands[:max_ru]}
+                    parts = [orig_sf[data_off : mb_name_off + 28]]
+
+                    def push(s):
+                        b = s.encode("utf-8")
+                        pad = align4(len(b)) - len(b)
+                        parts.append(struct.pack("<i", len(b)) + b + (b"\x00" * pad))
+
+                    push(lang)
+                    parts.append(struct.pack("<i", ui_count))
+                    for k, v in pairs:
+                        push(k)
+                        push(ru_map[k] if k in allowed else en_map.get(k, v))
+                    mb = b"".join(parts)
+                    obj1_new = align8(len(mb))
+                    sf_len = data_off + obj1_new + len(obj1_bytes)
+                    blk1_sz = sf_len - 131072
+                    if blk1_sz <= 0 or blk1_sz > 131072:
+                        return None
+                    sf_buf = bytearray(sf_len)
+                    sf_buf[:data_off] = orig_sf[:data_off]
+                    sf_buf[data_off : data_off + len(mb)] = mb
+                    sf_buf[data_off + obj1_new :] = obj1_bytes
+                    struct.pack_into(">Q", sf_buf, 24, sf_len)
+                    struct.pack_into("<I", sf_buf, obj0_size_off, len(mb))
+                    struct.pack_into("<Q", sf_buf, obj1_start_off, obj1_new)
+                    c0 = lz4.block.compress(bytes(sf_buf[:131072]), mode="high_compression", compression=12, store_size=False)
+                    c1 = lz4.block.compress(bytes(sf_buf[131072:]), mode="high_compression", compression=12, store_size=False)
+                    if len(c0) + len(c1) > total_budget:
+                        return None
+                    return sf_len, blk1_sz, bytearray(c0), bytearray(c1)
+
+                lo, hi, best = 0, len(cands), None
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    res = try_build(mid)
+                    if res:
+                        best = res
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                if best:
+                    sf_len, blk1_sz, c0, c1 = best
+                    bundle.cipher.encrypt_block_inplace(c0, 0)
+                    bundle.cipher.encrypt_block_inplace(c1, 1)
+                    bi_parts = [
+                        bundle.data_hash,
+                        struct.pack(">i", 2),
+                        struct.pack(">IIH", 131072, len(c0), bundle.blocks[0]["flags"]),
+                        struct.pack(">IIH", blk1_sz, len(c1), bundle.blocks[1]["flags"]),
+                        struct.pack(">i", len(bundle.dirs)),
+                    ]
+                    for d in bundle.dirs:
+                        bi_parts.append(struct.pack(">qqI", d["off"], sf_len, d["flags"]) + d["name"].encode("utf-8") + b"\x00")
+                    bi_plain = b"".join(bi_parts)
+                    bi_comp = lz4.block.compress(bi_plain, mode="high_compression", compression=12, store_size=False)
+                    new_sub = bytearray(sub_size)
+                    new_sub[: len(bundle.header_prefix)] = bundle.header_prefix
+                    struct.pack_into(">q", new_sub, bundle.fsize_off, sub_size)
+                    struct.pack_into(">II", new_sub, bundle.cinfo_off, len(bi_comp), len(bi_plain))
+                    new_sub[bundle.blocks_info_off : bundle.blocks_info_off + len(bi_comp)] = bi_comp
+                    new_sub[bundle.data_start : bundle.data_start + len(c0)] = c0
+                    new_sub[bundle.data_start + len(c0) : bundle.data_start + len(c0) + len(c1)] = c1
+                    out_ui = bytearray(orig_ui_buf)
+                    out_ui[sub_off : sub_off + sub_size] = new_sub
+                    ui_target.write_bytes(out_ui)
+                    record_file(ui_target, ui_bak)
+    except Exception:
+        pass
+
+    # 3. Fonts (Segoe UI Regular & Bold everywhere)
+    progress_cb(76, "Установка шрифтов Segoe UI (основные бандлы)...")
+    reg_font = Path(r"C:\Windows\Fonts\segoeui.ttf")
+    bold_font = Path(r"C:\Windows\Fonts\segoeuib.ttf")
+    if reg_font.is_file() and bold_font.is_file():
+        ttf_reg = reg_font.read_bytes()
+        ttf_bold = bold_font.read_bytes()
+        def_pkg = game_data / "StreamingAssets" / ".res" / "default_package"
+        for fn, ttf in [
+            ("xlpsyuxnoz1cjmawi1wcxa.r", ttf_reg),
+            ("0cisenmukjlgwwq2lypujw.r", ttf_reg),
+            ("awcxxitzquckttvmx0c5q.r", ttf_bold),
+        ]:
+            t_p = def_pkg / fn
+            b_p = bak_dir / f"{fn}.original"
+            if patch_font_bundle(t_p, b_p, ttf):
+                record_file(t_p, b_p)
+
+        progress_cb(84, "Патч шрифтов катсцен и HUD (StaticPackage)...")
+        static_pkg = game_data / "StreamingAssets" / ".res" / "static_package" / "6pq4a7hlp7zidu91dvvww.r"
+        static_bak = bak_dir / "6pq4a7hlp7zidu91dvvww.r.original"
+        if patch_static_pkg_fonts(static_pkg, static_bak, ttf_reg, ttf_bold):
+            record_file(static_pkg, static_bak)
+
+        progress_cb(94, "Патч шрифтов sharedassets0 и resources.assets...")
+        sa0 = game_data / "sharedassets0.assets"
+        sa0_bak = bak_dir / "sharedassets0.assets.original"
+        if sa0.is_file():
+            if not sa0_bak.is_file():
+                shutil.copy2(sa0, sa0_bak)
+            sf = bytearray(sa0_bak.read_bytes())
+            oi = sf.find(b"OTTO")
+            if oi >= 4 and len(ttf_reg) <= struct.unpack_from("<I", sf, oi - 4)[0]:
+                sf[oi : oi + len(ttf_reg)] = ttf_reg
+                sa0.write_bytes(sf)
+                record_file(sa0, sa0_bak)
+
+        res_a = game_data / "resources.assets"
+        res_bak = bak_dir / "resources.assets.original"
+        if res_a.is_file():
+            if not res_bak.is_file():
+                shutil.copy2(res_a, res_bak)
+            rbuf = bytearray(res_bak.read_bytes())
+            rpos = 0
+            rchanged = False
+            while True:
+                rpos = rbuf.find(b"OTTO", rpos)
+                if rpos < 0:
+                    break
+                dlen = struct.unpack_from("<I", rbuf, rpos - 4)[0]
+                if dlen == 17002512 and len(ttf_bold) <= dlen:
+                    rbuf[rpos : rpos + len(ttf_bold)] = ttf_bold
+                    rchanged = True
+                elif dlen == 16437608 and len(ttf_reg) <= dlen:
+                    rbuf[rpos : rpos + len(ttf_reg)] = ttf_reg
+                    rchanged = True
+                rpos += 4
+            if rchanged:
+                res_a.write_bytes(rbuf)
+                record_file(res_a, res_bak)
+
+    state = {"installed": True, "version": "2.0", "files": patched_files}
+    (bak_dir / "_ru_patch_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    progress_cb(100, "Готово! Русский язык и шрифты успешно установлены.")
+
+
+def rollback_to_jp(game_dir: Path, progress_cb):
+    game_data = game_dir / "AzurPromiliaJP_Data"
+    bak_dir = game_data / "_ENPatchBackup"
+    if not bak_dir.is_dir():
+        raise RuntimeError(
+            "Папка резервных копий (_ENPatchBackup) не найдена.\n"
+            "Если оригинальные файлы уже были перезаписаны без бэкапа, запустите проверку/восстановление файлов (修復) в лаунчере Yostar."
+        )
+
+    state_file = bak_dir / "_ru_patch_state.json"
+    restored = 0
+    restored_names = set()
+
+    if state_file.is_file():
+        try:
+            st = json.loads(state_file.read_text(encoding="utf-8"))
+            files = st.get("files", [])
+            for idx, item in enumerate(files, 1):
+                bak = bak_dir / item["backup"]
+                tgt = game_data / item["rel"]
+                pct = int(idx * 50 / max(len(files), 1))
+                progress_cb(pct, f"Восстановление {tgt.name}...")
+                if bak.is_file() and tgt.parent.is_dir():
+                    shutil.copy2(bak, tgt)
+                    restored += 1
+                    restored_names.add(bak.name)
+        except Exception:
+            pass
+
+    # Also restore any other *.original backups found in _ENPatchBackup
+    baks = [b for b in bak_dir.glob("*.original") if b.name not in restored_names]
+    for idx, bak in enumerate(baks, 1):
+        orig_name = bak.name[:-9]
+        pct = 50 + int(idx * 50 / max(len(baks), 1))
+        progress_cb(pct, f"Восстановление {orig_name}...")
+        targets = [p for p in game_data.rglob(orig_name) if "_ENPatchBackup" not in p.parts]
+        for t in targets:
+            shutil.copy2(bak, t)
+            restored += 1
+
+    if state_file.is_file():
+        state_file.write_text(json.dumps({"installed": False, "files": []}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if restored == 0:
+        raise RuntimeError("Не найдено файлов для восстановления в _ENPatchBackup.")
+    progress_cb(100, f"Откат завершён! Восстановлено базовых файлов: {restored}.")
+
+
+def parse_semver(v: str) -> tuple[int, ...]:
+    nums = []
+    for part in v.strip().lstrip("vV").split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        nums.append(int(digits) if digits else 0)
+    return tuple(nums)
+
+
+def check_github_update():
+    """Returns (latest_tag, download_url) if a newer version exists on GitHub Releases, else None."""
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    req = urllib.request.Request(url, headers={"User-Agent": f"AzurPromiliaRUPatcher/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    tag = str(data.get("tag_name", "")).strip()
+    if not tag or parse_semver(tag) <= parse_semver(APP_VERSION):
+        return None
+    for asset in data.get("assets", []):
+        name = str(asset.get("name", ""))
+        if name.lower().endswith(".exe"):
+            return tag, asset["browser_download_url"]
+    return None
+
+
+def download_and_apply_update(download_url: str, progress_cb):
+    if not getattr(sys, "frozen", False):
+        raise RuntimeError("Автообновление работает только в собранном .exe файле.")
+    cur_exe = Path(sys.executable).resolve()
+    new_exe = cur_exe.with_suffix(".exe.new")
+    req = urllib.request.Request(download_url, headers={"User-Agent": f"AzurPromiliaRUPatcher/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        with new_exe.open("wb") as fp:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                fp.write(chunk)
+                done += len(chunk)
+                if total > 0:
+                    pct = min(99, int(done * 100 / total))
+                    progress_cb(pct, f"Скачивание обновления... {done / 1048576:.1f} / {total / 1048576:.1f} МБ")
+    progress_cb(100, "Перезапуск обновлённого патчера...")
+    bat_path = Path(tempfile.gettempdir()) / "azur_ru_patcher_update.bat"
+    bat_content = (
+        "@echo off\r\n"
+        "timeout /t 1 /nobreak >nul\r\n"
+        ":retry\r\n"
+        f'move /y "{new_exe}" "{cur_exe}" >nul 2>&1\r\n'
+        "if errorlevel 1 (\r\n"
+        "  timeout /t 1 /nobreak >nul\r\n"
+        "  goto retry\r\n"
+        ")\r\n"
+        f'start "" "{cur_exe}"\r\n'
+        'del "%~f0"\r\n'
+    )
+    bat_path.write_text(bat_content, encoding="utf-8")
+    subprocess.Popen(["cmd", "/c", str(bat_path)], creationflags=0x08000000)
+
+
+def ensure_single_instance():
+    kernel32 = ctypes.windll.kernel32
+    user32 = ctypes.windll.user32
+    mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        hwnd = user32.FindWindowW(None, APP_TITLE)
+        if hwnd:
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+        sys.exit(0)
+    return mutex
+
+
+class PatcherApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.W, self.H = 680, 460
+        root.title(APP_TITLE)
+        root.geometry(f"{self.W}x{self.H}")
+        root.resizable(False, False)
+        root.overrideredirect(True)
+        self._center_window()
+
+        self.drag_x = 0
+        self.drag_y = 0
+        self.busy = False
+        self.progress_val = 0.0
+        self.target_progress = 0.0
+        self.shimmer_x = 0
+
+        self.canvas = tk.Canvas(root, width=self.W, height=self.H, highlightthickness=0, bd=0, bg="#0d1326")
+        self.canvas.pack(fill="both", expand=True)
+
+        self._build_background()
+        self._build_ui()
+        self.root.after(10, self._setup_taskbar_window)
+        self._refresh_status()
+        self._start_update_check()
+        self._animate()
+
+    def _setup_taskbar_window(self):
+        """Ensure borderless window always appears in Windows taskbar & Alt+Tab and restores cleanly."""
+        try:
+            GWL_EXSTYLE = -20
+            GWL_STYLE = -16
+            WS_EX_APPWINDOW = 0x00040000
+            WS_EX_TOOLWINDOW = 0x00000080
+            WS_MINIMIZEBOX = 0x00020000
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            if not hwnd:
+                hwnd = self.root.winfo_id()
+            self._hwnd = hwnd
+            ex_style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            ex_style = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style)
+            style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_STYLE)
+            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_MINIMIZEBOX)
+            self.root.wm_withdraw()
+            self.root.after(10, self.root.wm_deiconify)
+        except Exception:
+            self._hwnd = None
+
+    def _center_window(self):
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        self.root.geometry(f"{self.W}x{self.H}+{(sw - self.W)//2}+{(sh - self.H)//2}")
+
+    def _build_background(self):
+        bg_path = resource_path("patcher_bg.jpg")
+        img = Image.open(bg_path).convert("RGBA")
+        ratio = max(self.W / img.width, self.H / img.height)
+        nw, nh = int(img.width * ratio), int(img.height * ratio)
+        img = img.resize((nw, nh), Image.LANCZOS)
+        left = (nw - self.W) // 2
+        top = (nh - self.H) // 2
+        img = img.crop((left, top, left + self.W, top + self.H))
+        img = ImageEnhance.Brightness(img).enhance(0.76)
+
+        overlay = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(overlay)
+        d.rounded_rectangle([10, 10, self.W - 11, self.H - 11], radius=16, fill=(10, 16, 36, 158), outline=(110, 210, 255, 195), width=2)
+        d.rounded_rectangle([16, 16, self.W - 17, self.H - 17], radius=12, outline=(235, 200, 120, 165), width=1)
+        d.rounded_rectangle([17, 17, self.W - 18, 62], radius=11, fill=(14, 24, 54, 205))
+        d.rounded_rectangle([38, 124, self.W - 38, 242], radius=10, fill=(12, 20, 46, 198), outline=(90, 175, 240, 125), width=1)
+        d.rounded_rectangle([38, 254, self.W - 38, 330], radius=10, fill=(12, 20, 46, 188), outline=(90, 175, 240, 95), width=1)
+
+        combined = Image.alpha_composite(img, overlay)
+        self.bg_photo = ImageTk.PhotoImage(combined)
+        self.canvas.create_image(0, 0, anchor="nw", image=self.bg_photo)
+
+        for cx, cy in [(28, 28), (self.W - 28, 28), (28, self.H - 28), (self.W - 28, self.H - 28)]:
+            self.canvas.create_text(cx, cy, text="✦", fill="#f0d38c", font=("Segoe UI", 10, "bold"))
+
+    def _build_ui(self):
+        drag_bar = self.canvas.create_rectangle(17, 17, self.W - 80, 62, fill="", outline="")
+        self.canvas.tag_bind(drag_bar, "<Button-1>", self._start_drag)
+        self.canvas.tag_bind(drag_bar, "<B1-Motion>", self._on_drag)
+
+        self.canvas.create_text(
+            42, 40, anchor="w", text=f"✦  AZUR PROMILIA  ·  РУСИФИКАТОР (JP PC)  v{APP_VERSION}",
+            fill="#f5e7c4", font=("Segoe UI Semibold", 11)
+        )
+
+        self.update_info = None
+        self.btn_update = tk.Button(
+            self.root, text="", command=self._on_update, bg="#15803d", fg="#ffffff",
+            activebackground="#16a34a", activeforeground="#ffffff", bd=0,
+            font=("Segoe UI Semibold", 8), cursor="hand2"
+        )
+        self.update_btn_win = None
+
+        btn_min = tk.Button(
+            self.root, text="—", command=self._minimize, bg="#162447", fg="#cfe8ff",
+            activebackground="#233a6e", activeforeground="#ffffff", bd=0, font=("Segoe UI", 10, "bold"), cursor="hand2"
+        )
+        btn_close = tk.Button(
+            self.root, text="✕", command=self.root.destroy, bg="#162447", fg="#ffb3b3",
+            activebackground="#a8324a", activeforeground="#ffffff", bd=0, font=("Segoe UI", 10, "bold"), cursor="hand2"
+        )
+        self.canvas.create_window(self.W - 68, 40, window=btn_min, width=28, height=24)
+        self.canvas.create_window(self.W - 36, 40, window=btn_close, width=28, height=24)
+
+        self.canvas.create_text(
+            self.W // 2, 88, text="Полный перевод диалогов и интерфейса + шрифты Segoe UI",
+            fill="#d9f0ff", font=("Segoe UI", 11)
+        )
+        self.canvas.create_text(
+            self.W // 2, 108, text="Автоматический бэкап оригинальных файлов · Безопасный откат в 1 клик",
+            fill="#8fb8de", font=("Segoe UI", 9)
+        )
+
+        self.canvas.create_text(54, 144, anchor="w", text="ПУТЬ К ПАПКЕ ИГРЫ (AZUPRO_JP):", fill="#f0d38c", font=("Segoe UI Semibold", 9))
+        self.path_var = tk.StringVar(value=auto_detect_game_dir())
+        self.path_var.trace_add("write", lambda *_: self._refresh_status())
+        self.path_entry = tk.Entry(
+            self.root, textvariable=self.path_var, bg="#0b132b", fg="#eef6ff",
+            insertbackground="#6fd3ff", relief="flat", font=("Segoe UI", 10),
+            highlightthickness=1, highlightbackground="#3b6ea5", highlightcolor="#70d6ff"
+        )
+        self.canvas.create_window(295, 178, window=self.path_entry, width=482, height=30)
+
+        self.btn_browse = tk.Button(
+            self.root, text="Обзор...", command=self._browse, bg="#1e3c72", fg="#ffffff",
+            activebackground="#2a5298", activeforeground="#ffffff", bd=0,
+            font=("Segoe UI Semibold", 9), cursor="hand2"
+        )
+        self.canvas.create_window(590, 178, window=self.btn_browse, width=82, height=30)
+
+        # Live patch status badge
+        self.patch_badge_id = self.canvas.create_text(
+            54, 218, anchor="w", text="Проверка статуса...", fill="#93c5fd", font=("Segoe UI Semibold", 9)
+        )
+
+        self.status_id = self.canvas.create_text(
+            54, 276, anchor="w", text="Готов к работе. Закройте игру перед установкой.",
+            fill="#e3f2ff", font=("Segoe UI", 9)
+        )
+        self.pct_id = self.canvas.create_text(
+            self.W - 54, 276, anchor="e", text="0%",
+            fill="#70e1ff", font=("Segoe UI Semibold", 10)
+        )
+
+        self.bar_x1, self.bar_y1, self.bar_x2, self.bar_y2 = 54, 296, self.W - 54, 312
+        self.canvas.create_rectangle(self.bar_x1, self.bar_y1, self.bar_x2, self.bar_y2, fill="#091024", outline="#2e5c8a", width=1)
+        self.bar_fill = self.canvas.create_rectangle(self.bar_x1 + 1, self.bar_y1 + 1, self.bar_x1 + 1, self.bar_y2 - 1, fill="#38bdf8", outline="")
+        self.bar_glow = self.canvas.create_rectangle(self.bar_x1 + 1, self.bar_y1 + 1, self.bar_x1 + 1, self.bar_y2 - 1, fill="#bae6fd", outline="")
+
+        self.btn_install = tk.Button(
+            self.root, text="✦  Накатить русский язык", command=self._on_install,
+            bg="#1d6fa5", fg="#ffffff", activebackground="#2589cc", activeforeground="#ffffff",
+            bd=0, font=("Segoe UI Semibold", 11), cursor="hand2"
+        )
+        self.btn_rollback = tk.Button(
+            self.root, text="↺  Вернуть стандартный (JP)", command=self._on_rollback,
+            bg="#2b334e", fg="#e2e8f0", activebackground="#3d496e", activeforeground="#ffffff",
+            bd=0, font=("Segoe UI Semibold", 10), cursor="hand2"
+        )
+        self.canvas.create_window(205, 380, window=self.btn_install, width=290, height=44)
+        self.canvas.create_window(500, 380, window=self.btn_rollback, width=260, height=44)
+
+        self.canvas.create_text(
+            self.W // 2, 428, text="VStringPool ~99.7% RU  ·  Static UI (LZ4HC-12)  ·  Segoe UI (вкл. катсцены и HUD)",
+            fill="#7a99bd", font=("Segoe UI", 8)
+        )
+
+    def _refresh_status(self):
+        text, color, _ = detect_patch_status(self.path_var.get().strip())
+        self.canvas.itemconfig(self.patch_badge_id, text=text, fill=color)
+
+    def _start_drag(self, event):
+        self.drag_x = event.x
+        self.drag_y = event.y
+
+    def _on_drag(self, event):
+        x = self.root.winfo_x() + (event.x - self.drag_x)
+        y = self.root.winfo_y() + (event.y - self.drag_y)
+        self.root.geometry(f"+{x}+{y}")
+
+    def _minimize(self):
+        if getattr(self, "_hwnd", None):
+            ctypes.windll.user32.ShowWindow(self._hwnd, 6)  # SW_MINIMIZE
+        else:
+            self.root.iconify()
+
+    def _browse(self):
+        d = filedialog.askdirectory(title="Выберите папку игры AZUPRO_JP")
+        if d:
+            self.path_var.set(d)
+
+    def _set_progress(self, pct: float, text: str):
+        self.root.after(0, self._apply_progress_ui, pct, text)
+
+    def _apply_progress_ui(self, pct: float, text: str):
+        self.target_progress = max(0.0, min(100.0, float(pct)))
+        self.canvas.itemconfig(self.status_id, text=text)
+        self.canvas.itemconfig(self.pct_id, text=f"{int(self.target_progress)}%")
+
+    def _animate(self):
+        if abs(self.progress_val - self.target_progress) > 0.2:
+            self.progress_val += (self.target_progress - self.progress_val) * 0.22
+        else:
+            self.progress_val = self.target_progress
+
+        full_w = (self.bar_x2 - self.bar_x1) - 2
+        cur_w = int(full_w * (self.progress_val / 100.0))
+        self.canvas.coords(self.bar_fill, self.bar_x1 + 1, self.bar_y1 + 1, self.bar_x1 + 1 + cur_w, self.bar_y2 - 1)
+
+        if self.busy and cur_w > 24:
+            self.shimmer_x = (self.shimmer_x + 7) % max(cur_w, 1)
+            gx1 = self.bar_x1 + 1 + self.shimmer_x
+            gx2 = min(gx1 + 36, self.bar_x1 + 1 + cur_w)
+            self.canvas.coords(self.bar_glow, gx1, self.bar_y1 + 1, gx2, self.bar_y2 - 1)
+        else:
+            self.canvas.coords(self.bar_glow, 0, 0, 0, 0)
+
+        self.root.after(25, self._animate)
+
+    def _set_busy(self, busy: bool):
+        self.busy = busy
+        st = "disabled" if busy else "normal"
+        self.btn_install.config(state=st)
+        self.btn_rollback.config(state=st)
+        self.btn_browse.config(state=st)
+
+    def _run_worker(self, fn, done_title: str):
+        path_str = self.path_var.get().strip()
+        if not path_str or not Path(path_str).is_dir():
+            messagebox.showwarning("Путь не указан", "Укажите существующую папку с игрой (AZUPRO_JP).")
+            return
+        if is_game_running():
+            messagebox.showwarning("Игра запущена", "Сначала закройте AzurPromiliaJP.exe, затем повторите.")
+            return
+        self._set_busy(True)
+        self.progress_val = 0.0
+        self.target_progress = 0.0
+
+        def worker():
+            try:
+                fn(Path(path_str), self._set_progress)
+                self.root.after(0, lambda: (self._refresh_status(), messagebox.showinfo(done_title, "Операция успешно завершена!")))
+            except Exception as ex:
+                msg = str(ex)
+                self.root.after(0, lambda: (self._refresh_status(), self._apply_progress_ui(0, f"Ошибка: {msg[:70]}"), messagebox.showerror("Ошибка", msg)))
+            finally:
+                self.root.after(0, lambda: self._set_busy(False))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _start_update_check(self):
+        def worker():
+            try:
+                res = check_github_update()
+                if res:
+                    tag, url = res
+                    self.root.after(0, lambda: self._show_update_available(tag, url))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_update_available(self, tag: str, url: str):
+        self.update_info = (tag, url)
+        self.btn_update.config(text=f"⬇ Обновить до {tag}")
+        if self.update_btn_win is None:
+            self.update_btn_win = self.canvas.create_window(self.W - 154, 40, window=self.btn_update, width=128, height=24)
+
+    def _on_update(self):
+        if not self.update_info or self.busy:
+            return
+        tag, url = self.update_info
+        if not messagebox.askyesno("Обновление доступно", f"Найдена новая версия {tag} на GitHub.\nСкачать и перезапустить патчер сейчас?"):
+            return
+        self._set_busy(True)
+        self.progress_val = 0.0
+        self.target_progress = 0.0
+
+        def worker():
+            try:
+                download_and_apply_update(url, self._set_progress)
+                self.root.after(300, self.root.destroy)
+            except Exception as ex:
+                msg = str(ex)
+                self.root.after(0, lambda: (self._apply_progress_ui(0, f"Ошибка обновления: {msg[:60]}"), messagebox.showerror("Ошибка обновления", msg), self._set_busy(False)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_install(self):
+        self._run_worker(install_russian_patch, "Установка завершена")
+
+    def _on_rollback(self):
+        self._run_worker(rollback_to_jp, "Откат завершён")
+
+
+def main():
+    _mutex = ensure_single_instance()
+    root = tk.Tk()
+    PatcherApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
