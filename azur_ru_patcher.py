@@ -999,7 +999,7 @@ def _clean_env_for_child() -> dict[str, str]:
     """Strip PyInstaller _MEI / _PYI variables so a restarted --onefile exe never loads DLLs from a deleted _MEI dir."""
     env = os.environ.copy()
     meipass = getattr(sys, "_MEIPASS", None)
-    bad_prefixes = ("_MEI", "_PYI_")
+    bad_prefixes = ("_MEI", "_PYI_", "_PY2_")
     bad_exact = {"TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH"}
     for k in list(env.keys()):
         if k in bad_exact or k.startswith(bad_prefixes):
@@ -1049,6 +1049,10 @@ def download_and_apply_update(download_url: str, progress_cb):
         'set "_PYI_ARCHIVE_FILE="\r\n'
         'set "_PYI_PARENT_PROCESS_LEVEL="\r\n'
         'set "_PYI_SPLASH_IPC="\r\n'
+        'set "_PY2_APPLICATION_HOME_DIR="\r\n'
+        'set "_PY2_ARCHIVE_FILE="\r\n'
+        'set "_PY2_PARENT_PROCESS_LEVEL="\r\n'
+        'set "_PY2_SPLASH_IPC="\r\n'
         'set "TCL_LIBRARY="\r\n'
         'set "TK_LIBRARY="\r\n'
         'set "PYTHONHOME="\r\n'
