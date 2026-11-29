@@ -15,10 +15,11 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import lz4.block
+import pystray
 from Crypto.Cipher import AES
 from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
-APP_VERSION = "0.1.2"
+APP_VERSION = "0.1.3"
 GITHUB_REPO = "devdipe/azur-promilia-ru-patcher"
 APP_TITLE_PREFIX = "Azur Promilia — Русификатор (JP PC)"
 APP_TITLE = f"{APP_TITLE_PREFIX} v{APP_VERSION}"
@@ -485,7 +486,7 @@ def find_static_ui_bundle(game_data: Path):
 
 
 def detect_patch_status(game_dir_str: str) -> tuple[str, str, bool]:
-    """Returns (label_text, color_hex, has_backups)."""
+    """Returns (label_text, color_hex, is_installed)."""
     if not game_dir_str:
         return ("✕ Папка игры не указана", "#f87171", False)
     gd = Path(game_dir_str) / "AzurPromiliaJP_Data"
@@ -500,7 +501,14 @@ def detect_patch_status(game_dir_str: str) -> tuple[str, str, bool]:
         try:
             st = json.loads(state_file.read_text(encoding="utf-8"))
             if st.get("installed"):
-                return (f"● Патч установлен (RU · файлов: {len(st.get('files', []))})", "#4ade80", has_baks)
+                # Verify VStringPool wasn't overwritten by a game update via launcher
+                vs_rel = st.get("vstring_rel")
+                vs_size = st.get("vstring_size")
+                if vs_rel and vs_size:
+                    vs_cur = gd / vs_rel
+                    if vs_cur.is_file() and vs_cur.stat().st_size != vs_size:
+                        return ("⚠ Игра обновилась — переустановите русский патч", "#fb923c", False)
+                return (f"● Патч установлен (RU · файлов: {len(st.get('files', []))})", "#4ade80", True)
         except Exception:
             pass
 
@@ -513,7 +521,63 @@ def detect_patch_status(game_dir_str: str) -> tuple[str, str, bool]:
                 if matches and matches[0].stat().st_size != b.stat().st_size:
                     return ("● Патч установлен (RU · обнаружен по файлам)", "#4ade80", True)
 
-    return ("○ Оригинал (JP) — русский патч не установлен", "#fbbf24", has_baks)
+    return ("○ Оригинал (JP) — русский патч не установлен", "#fbbf24", False)
+
+
+def _config_file() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "AzurPromiliaRUPatcher"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "config.json"
+
+
+def load_user_config() -> dict:
+    try:
+        p = _config_file()
+        if p.is_file():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def save_user_config(cfg: dict):
+    try:
+        _config_file().write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def find_launcher_exe(game_dir: Path) -> Path | None:
+    cfg = load_user_config()
+    saved = cfg.get("launcher_exe")
+    if saved and Path(saved).is_file():
+        return Path(saved)
+
+    candidates = [
+        game_dir.parent / "AZUPRO_JP_Gamelauncher" / "AZUPRO_JP_Gamelauncher.exe",
+        game_dir / "AZUPRO_JP_Gamelauncher.exe",
+        Path(r"C:\Games\YostarGames\AZUPRO_JP_Gamelauncher\AZUPRO_JP_Gamelauncher.exe"),
+        Path(r"D:\Games\YostarGames\AZUPRO_JP_Gamelauncher\AZUPRO_JP_Gamelauncher.exe"),
+        Path(r"E:\Games\YostarGames\AZUPRO_JP_Gamelauncher\AZUPRO_JP_Gamelauncher.exe"),
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+
+    if game_dir.parent.is_dir():
+        for d in game_dir.parent.iterdir():
+            if d.is_dir() and "launcher" in d.name.lower():
+                for exe in d.glob("*.exe"):
+                    if "uninstall" not in exe.name.lower() and "elevate" not in exe.name.lower():
+                        return exe
+    return None
+
+
+def launch_exe_windows(exe_path: Path):
+    """Launch a Windows executable cleanly via ShellExecuteW (handles UAC manifests and working dir)."""
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "open", str(exe_path), None, str(exe_path.parent), 1)
+    if rc <= 32:
+        raise RuntimeError(f"Не удалось запустить {exe_path.name} (код ShellExecute: {rc}).")
 
 
 def patch_static_pkg_fonts(target: Path, backup: Path, ttf_reg: bytes, ttf_bold: bytes):
@@ -918,7 +982,13 @@ def install_russian_patch(game_dir: Path, progress_cb):
                 res_a.write_bytes(rbuf)
                 record_file(res_a, res_bak)
 
-    state = {"installed": True, "version": "2.0", "files": patched_files}
+    state = {
+        "installed": True,
+        "version": APP_VERSION,
+        "vstring_rel": str(vs_target.relative_to(game_data)),
+        "vstring_size": vs_target.stat().st_size,
+        "files": patched_files,
+    }
     (bak_dir / "_ru_patch_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     progress_cb(100, "Готово! Русский язык и шрифты успешно установлены.")
 
@@ -980,6 +1050,14 @@ def parse_semver(v: str) -> tuple[int, ...]:
 
 
 LOCAL_CHANGELOG = [
+    (
+        "v0.1.3",
+        "2026-11-29",
+        "• Добавлены кнопки «▶ Запустить игру» и «🚀 Открыть лаунчер» прямо в окне патчера.\n"
+        "• Умная проверка перед запуском: если игра обновилась через лаунчер и снесла перевод, патчер предложит переустановить русский в 1 клик перед стартом.\n"
+        "• Полноценная работа в системном трее Windows (справа у часов): закрытие окна сворачивает приложение в трей, а через меню трея можно открыть окно, запустить игру/лаунчер или полностью выйти.\n"
+        "• Добавлена фирменная иконка приложения с героиней в стиле Azur Promilia (в .exe, окне, панели задач и трее).",
+    ),
     (
         "v0.1.2",
         "2026-11-29",
@@ -1155,6 +1233,7 @@ def ensure_single_instance():
     if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         hwnd = _find_existing_patcher_hwnd() or user32.FindWindowW(None, APP_TITLE)
         if hwnd:
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW (unhides if in tray)
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
             user32.SetForegroundWindow(hwnd)
         sys.exit(0)
@@ -1183,26 +1262,99 @@ class PatcherApp:
     def __init__(self, root: tk.Tk, mutex=None):
         self.root = root
         self.mutex = mutex
-        self.W, self.H = 680, 460
+        self.W, self.H = 680, 515
         root.title(APP_TITLE)
         root.configure(bg="#0d1326")
         root.resizable(False, False)
         self._center_window()
         enable_dark_titlebar(root)
+        self._apply_window_icon()
 
         self.busy = False
         self.progress_val = 0.0
         self.target_progress = 0.0
         self.shimmer_x = 0
+        self.tray_icon = None
+        self._tray_notified = False
+        self.minimize_on_launch = tk.BooleanVar(value=True)
 
         self.canvas = tk.Canvas(root, width=self.W, height=self.H, highlightthickness=0, bd=0, bg="#0d1326")
         self.canvas.pack(fill="both", expand=True)
 
         self._build_background()
         self._build_ui()
+        self._setup_tray()
+        self.root.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
+        self.root.bind("<FocusIn>", lambda _e: self._refresh_status())
         self._refresh_status()
         self._start_update_check()
         self._animate()
+
+    def _apply_window_icon(self):
+        try:
+            ico_p = resource_path("app_icon.ico")
+            if ico_p.is_file():
+                self.root.iconbitmap(default=str(ico_p))
+            png_p = resource_path("app_icon.png")
+            if png_p.is_file():
+                self._icon_photo = ImageTk.PhotoImage(Image.open(png_p).resize((64, 64), Image.LANCZOS))
+                self.root.iconphoto(True, self._icon_photo)
+        except Exception:
+            pass
+
+    def _setup_tray(self):
+        try:
+            png_p = resource_path("app_icon.png")
+            tray_img = Image.open(png_p).convert("RGBA").resize((64, 64), Image.LANCZOS) if png_p.is_file() else Image.new("RGBA", (64, 64), (29, 111, 165, 255))
+            menu = pystray.Menu(
+                pystray.MenuItem("Открыть окно", lambda _icon, _item: self.root.after(0, self._restore_from_tray), default=True),
+                pystray.MenuItem("▶ Запустить игру", lambda _icon, _item: self.root.after(0, self._on_launch_game)),
+                pystray.MenuItem("🚀 Открыть лаунчер", lambda _icon, _item: self.root.after(0, self._on_launch_launcher)),
+                pystray.MenuItem("📋 История изменений", lambda _icon, _item: self.root.after(0, lambda: (self._restore_from_tray(), self._open_changelog()))),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Выход", lambda _icon, _item: self.root.after(0, self._quit_app)),
+            )
+            self.tray_icon = pystray.Icon("AzurPromiliaRUPatcher", tray_img, APP_TITLE, menu)
+            threading.Thread(target=self.tray_icon.run, daemon=True).start()
+        except Exception:
+            self.tray_icon = None
+
+    def _hide_to_tray(self):
+        if self.tray_icon is not None:
+            self.root.withdraw()
+            if not self._tray_notified:
+                self._tray_notified = True
+                try:
+                    self.tray_icon.notify("Приложение свёрнуто в трей. Нажмите на иконку, чтобы вернуть окно.", "Azur Promilia — Русификатор")
+                except Exception:
+                    pass
+        else:
+            self._quit_app()
+
+    def _restore_from_tray(self):
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        self.root.focus_force()
+        self._refresh_status()
+
+    def _quit_app(self):
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+            self.tray_icon = None
+        if self.mutex:
+            try:
+                ctypes.windll.kernel32.CloseHandle(self.mutex)
+            except Exception:
+                pass
+            self.mutex = None
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     def _center_window(self):
         sw = self.root.winfo_screenwidth()
@@ -1312,11 +1464,31 @@ class PatcherApp:
             bg="#2b334e", fg="#e2e8f0", activebackground="#3d496e", activeforeground="#ffffff",
             bd=0, font=("Segoe UI Semibold", 10), cursor="hand2"
         )
-        self.canvas.create_window(205, 380, window=self.btn_install, width=290, height=44)
-        self.canvas.create_window(500, 380, window=self.btn_rollback, width=260, height=44)
+        self.canvas.create_window(205, 366, window=self.btn_install, width=290, height=40)
+        self.canvas.create_window(500, 366, window=self.btn_rollback, width=260, height=40)
+
+        self.btn_play = tk.Button(
+            self.root, text="▶  Запустить игру", command=self._on_launch_game,
+            bg="#0f766e", fg="#ffffff", activebackground="#0d9488", activeforeground="#ffffff",
+            bd=0, font=("Segoe UI Semibold", 11), cursor="hand2"
+        )
+        self.btn_launcher = tk.Button(
+            self.root, text="🚀  Открыть лаунчер", command=self._on_launch_launcher,
+            bg="#312e81", fg="#e0e7ff", activebackground="#4338ca", activeforeground="#ffffff",
+            bd=0, font=("Segoe UI Semibold", 10), cursor="hand2"
+        )
+        self.canvas.create_window(205, 420, window=self.btn_play, width=290, height=40)
+        self.canvas.create_window(500, 420, window=self.btn_launcher, width=260, height=40)
+
+        self.chk_min = tk.Checkbutton(
+            self.root, text="Сворачивать в трей после запуска игры", variable=self.minimize_on_launch,
+            bg="#0d1326", fg="#a8c7e8", selectcolor="#162447", activebackground="#0d1326",
+            activeforeground="#ffffff", bd=0, highlightthickness=0, font=("Segoe UI", 8), cursor="hand2"
+        )
+        self.canvas.create_window(195, 462, window=self.chk_min)
 
         self.canvas.create_text(
-            self.W // 2, 428, text="VStringPool ~99.7% RU  ·  Static UI (LZ4HC-12)  ·  Segoe UI (вкл. катсцены и HUD)",
+            self.W // 2, 488, text="VStringPool ~99.7% RU  ·  Static UI (LZ4HC-12)  ·  Segoe UI · Работает в трее Windows",
             fill="#7a99bd", font=("Segoe UI", 8)
         )
 
@@ -1363,8 +1535,10 @@ class PatcherApp:
         self.btn_install.config(state=st)
         self.btn_rollback.config(state=st)
         self.btn_browse.config(state=st)
+        self.btn_play.config(state=st)
+        self.btn_launcher.config(state=st)
 
-    def _run_worker(self, fn, done_title: str):
+    def _run_worker(self, fn, done_title: str, on_success=None):
         path_str = self.path_var.get().strip()
         if not path_str or not Path(path_str).is_dir():
             messagebox.showwarning("Путь не указан", "Укажите существующую папку с игрой (AZUPRO_JP).")
@@ -1379,7 +1553,10 @@ class PatcherApp:
         def worker():
             try:
                 fn(Path(path_str), self._set_progress)
-                self.root.after(0, lambda: (self._refresh_status(), messagebox.showinfo(done_title, "Операция успешно завершена!")))
+                if on_success:
+                    self.root.after(0, lambda: (self._refresh_status(), on_success()))
+                else:
+                    self.root.after(0, lambda: (self._refresh_status(), messagebox.showinfo(done_title, "Операция успешно завершена!")))
             except Exception as ex:
                 msg = str(ex)
                 self.root.after(0, lambda: (self._refresh_status(), self._apply_progress_ui(0, f"Ошибка: {msg[:70]}"), messagebox.showerror("Ошибка", msg)))
@@ -1518,13 +1695,76 @@ class PatcherApp:
         ).pack()
 
     def _finish_update_exit(self):
-        if self.mutex:
+        self._quit_app()
+
+    def _on_launch_game(self):
+        if self.busy:
+            return
+        path_str = self.path_var.get().strip()
+        if not path_str or not Path(path_str).is_dir():
+            self._restore_from_tray()
+            messagebox.showwarning("Путь не указан", "Укажите папку с игрой (AZUPRO_JP).")
+            return
+        game_exe = Path(path_str) / "AzurPromiliaJP.exe"
+        if not game_exe.is_file():
+            self._restore_from_tray()
+            messagebox.showwarning("Файл не найден", f"Не найден файл игры:\n{game_exe}")
+            return
+        if is_game_running():
+            self._restore_from_tray()
+            messagebox.showinfo("Игра уже запущена", "AzurPromiliaJP.exe уже работает.")
+            return
+
+        def do_launch():
             try:
-                ctypes.windll.kernel32.CloseHandle(self.mutex)
-            except Exception:
-                pass
-            self.mutex = None
-        self.root.destroy()
+                launch_exe_windows(game_exe)
+                self._apply_progress_ui(100, "Игра запущена! Приятной игры ✦")
+                if self.minimize_on_launch.get():
+                    self.root.after(600, self._hide_to_tray)
+            except Exception as ex:
+                self._restore_from_tray()
+                messagebox.showerror("Ошибка запуска игры", str(ex))
+
+        _, _, is_installed = detect_patch_status(path_str)
+        if not is_installed:
+            self._restore_from_tray()
+            ans = messagebox.askyesnocancel(
+                "Русский патч не установлен",
+                "Русский перевод сейчас не установлен (возможно, игра обновилась через лаунчер).\n\n"
+                "• Да — установить русский перевод и сразу запустить игру\n"
+                "• Нет — запустить игру как есть (JP)",
+            )
+            if ans is None:
+                return
+            if ans:
+                self._run_worker(install_russian_patch, "Установка завершена", on_success=do_launch)
+                return
+        do_launch()
+
+    def _on_launch_launcher(self):
+        if self.busy:
+            return
+        path_str = self.path_var.get().strip()
+        game_dir = Path(path_str) if path_str else Path(auto_detect_game_dir() or ".")
+        launcher_exe = find_launcher_exe(game_dir)
+        if not launcher_exe:
+            self._restore_from_tray()
+            picked = filedialog.askopenfilename(
+                title="Укажите файл лаунчера Yostar (AZUPRO_JP_Gamelauncher.exe)",
+                filetypes=[("Исполняемые файлы", "*.exe")],
+            )
+            if not picked:
+                return
+            launcher_exe = Path(picked)
+            cfg = load_user_config()
+            cfg["launcher_exe"] = str(launcher_exe)
+            save_user_config(cfg)
+        try:
+            launch_exe_windows(launcher_exe)
+            self._apply_progress_ui(0, f"Лаунчер запущен ({launcher_exe.name}).")
+        except Exception as ex:
+            self._restore_from_tray()
+            messagebox.showerror("Ошибка запуска лаунчера", str(ex))
 
     def _on_update(self):
         if not self.update_info or self.busy:
