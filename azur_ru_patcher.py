@@ -1,5 +1,6 @@
 import ctypes
 import gzip
+import hashlib
 import json
 import os
 import shutil
@@ -19,8 +20,14 @@ import pystray
 from Crypto.Cipher import AES
 from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
-APP_VERSION = "0.1.3"
+APP_VERSION = "0.1.4"
 GITHUB_REPO = "devdipe/azur-promilia-ru-patcher"
+YOSTAR_GAME_CONFIG_URL = "https://api-launcher-jp.yo-star.com/api/launcher/game/config"
+YOSTAR_GAME_TAG = "AZUPRO_JP"
+YOSTAR_LAUNCHER_VERSION = "1.8.1"
+YOSTAR_CONFIG_SIGNATURE_SALT = "DE7108E9B2842FD460F4777702727869"
+YOSTAR_LAUNCHER_EXE = "AZUPRO_JP_Gamelauncher.exe"
+LEGACY_PATCH_GAME_VERSION = "1.0.2"
 APP_TITLE_PREFIX = "Azur Promilia — Русификатор (JP PC)"
 APP_TITLE = f"{APP_TITLE_PREFIX} v{APP_VERSION}"
 MUTEX_NAME = "Local\\AzurPromilia_RU_Patcher_SingleInstance_v2"
@@ -485,6 +492,78 @@ def find_static_ui_bundle(game_data: Path):
     return None
 
 
+def read_patch_state(path: Path) -> dict:
+    try:
+        state = json.loads(path.read_bytes())
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_patch_state(path: Path, state: dict):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        temporary_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def patch_state_files(state: dict) -> list[dict]:
+    files = state.get("files")
+    if not isinstance(files, list):
+        return []
+    valid = []
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        for key in ("rel", "backup"):
+            value = item.get(key)
+            if not isinstance(value, str) or not value:
+                break
+            path = Path(value)
+            if path.anchor or not path.parts or ".." in path.parts:
+                break
+        else:
+            valid.append(item)
+    return valid
+
+
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def remember_legacy_patch_files(game_dir: Path):
+    if game_version_key(installed_game_version(game_dir)) != game_version_key(LEGACY_PATCH_GAME_VERSION):
+        return
+    game_data = game_dir / "AzurPromiliaJP_Data"
+    backup_dir = game_data / "_ENPatchBackup"
+    state_file = backup_dir / "_ru_patch_state.json"
+    state = read_patch_state(state_file)
+    if not state.get("installed") or state.get("game_version"):
+        return
+    snapshot_file = backup_dir / "_legacy_patch_hashes.json"
+    try:
+        state_hash = file_sha256(state_file)
+        if read_patch_state(snapshot_file).get("state_hash") == state_hash:
+            return
+        hashes = {}
+        for entry in patch_state_files(state):
+            relative = Path(entry["rel"])
+            target = game_data / relative
+            if target.is_file() and (backup_dir / entry["backup"]).is_file():
+                hashes[str(relative)] = file_sha256(target)
+        if (
+            game_version_key(installed_game_version(game_dir)) == game_version_key(LEGACY_PATCH_GAME_VERSION)
+            and file_sha256(state_file) == state_hash
+        ):
+            write_patch_state(snapshot_file, {"state_hash": state_hash, "hashes": hashes})
+    except OSError:
+        pass
+
+
 def detect_patch_status(game_dir_str: str) -> tuple[str, str, bool]:
     """Returns (label_text, color_hex, is_installed)."""
     if not game_dir_str:
@@ -497,23 +576,24 @@ def detect_patch_status(game_dir_str: str) -> tuple[str, str, bool]:
     baks = list(bak_dir.glob("*.original")) if bak_dir.is_dir() else []
     has_baks = len(baks) > 0
 
-    if state_file.is_file():
-        try:
-            st = json.loads(state_file.read_text(encoding="utf-8"))
-            if st.get("installed"):
-                # Verify VStringPool wasn't overwritten by a game update via launcher
-                vs_rel = st.get("vstring_rel")
-                vs_size = st.get("vstring_size")
-                if vs_rel and vs_size:
-                    vs_cur = gd / vs_rel
-                    if vs_cur.is_file() and vs_cur.stat().st_size != vs_size:
-                        return ("⚠ Игра обновилась — переустановите русский патч", "#fb923c", False)
-                return (f"● Патч установлен (RU · файлов: {len(st.get('files', []))})", "#4ade80", True)
-        except Exception:
-            pass
+    st = read_patch_state(state_file)
+    installed_version = game_version_key(installed_game_version(Path(game_dir_str)))
+    patched_version = game_version_key(st.get("game_version") or LEGACY_PATCH_GAME_VERSION)
+    if st.get("installed"):
+        if installed_version and installed_version != patched_version:
+            return ("⚠ Игра обновилась — переустановите русский патч", "#fb923c", False)
+        vs_rel = st.get("vstring_rel")
+        vs_size = st.get("vstring_size")
+        if vs_rel and vs_size:
+            try:
+                if (gd / vs_rel).stat().st_size != vs_size:
+                    return ("⚠ Игровые файлы изменились — переустановите русский патч", "#fb923c", False)
+            except OSError:
+                return ("⚠ Файл перевода не найден — переустановите русский патч", "#fb923c", False)
+        return (f"● Патч установлен (RU · файлов: {len(patch_state_files(st))})", "#4ade80", True)
 
     # Heuristic check even if state file is missing: compare VStringPool size vs .original
-    if has_baks:
+    if has_baks and not st and installed_version in (None, game_version_key(LEGACY_PATCH_GAME_VERSION)):
         for b in baks:
             orig_name = b.name[:-9]
             if orig_name.endswith(".r") and b.stat().st_size > 50_000_000:
@@ -547,11 +627,13 @@ def save_user_config(cfg: dict):
         pass
 
 
-def find_launcher_exe(game_dir: Path) -> Path | None:
+def find_launcher_exe(game_dir: Path, *, official_only: bool = False) -> Path | None:
     cfg = load_user_config()
     saved = cfg.get("launcher_exe")
-    if saved and Path(saved).is_file():
-        return Path(saved)
+    if isinstance(saved, str) and saved:
+        saved_path = Path(saved)
+        if saved_path.is_file() and (not official_only or saved_path.name.casefold() == YOSTAR_LAUNCHER_EXE.casefold()):
+            return saved_path
 
     candidates = [
         game_dir.parent / "AZUPRO_JP_Gamelauncher" / "AZUPRO_JP_Gamelauncher.exe",
@@ -564,7 +646,7 @@ def find_launcher_exe(game_dir: Path) -> Path | None:
         if c.is_file():
             return c
 
-    if game_dir.parent.is_dir():
+    if not official_only and game_dir.parent.is_dir():
         for d in game_dir.parent.iterdir():
             if d.is_dir() and "launcher" in d.name.lower():
                 for exe in d.glob("*.exe"):
@@ -581,18 +663,66 @@ def launch_exe_windows(exe_path: Path, params: list[str] | None = None):
         raise RuntimeError(f"Не удалось запустить {exe_path.name} (код ShellExecute: {rc}).")
 
 
+def read_game_launcher_config(game_dir: Path) -> dict:
+    try:
+        data = json.loads((game_dir / "game-launcher-config.json").read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
 def get_game_launch_params(game_dir: Path) -> list[str]:
-    """Read official launch parameters from game-launcher-config.json (e.g. -start=azurpromilia_launcher)."""
-    cfg_path = game_dir / "game-launcher-config.json"
-    if cfg_path.is_file():
-        try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            params = data.get("params")
-            if isinstance(params, list) and params:
-                return [str(x) for x in params]
-        except Exception:
-            pass
+    params = read_game_launcher_config(game_dir).get("params")
+    if isinstance(params, list) and params:
+        return [str(x) for x in params]
     return ["-start=azurpromilia_launcher"]
+
+
+def game_version_key(value: object) -> tuple[int, int, int, int] | None:
+    if not isinstance(value, str):
+        return None
+    parts = value.split(".")
+    if not 2 <= len(parts) <= 4 or any(
+        not part.isascii() or not part.isdecimal() or len(part) > 9 for part in parts
+    ):
+        return None
+    parts += ["0"] * (4 - len(parts))
+    return int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
+
+
+def installed_game_version(game_dir: Path) -> str | None:
+    config = read_game_launcher_config(game_dir)
+    version = config.get("version")
+    if config.get("tag", YOSTAR_GAME_TAG) == YOSTAR_GAME_TAG and game_version_key(version):
+        return version
+    return None
+
+
+def fetch_latest_game_version() -> str | None:
+    # The launcher signs its public catalog request with its embedded app metadata.
+    head = {"game_tag": YOSTAR_GAME_TAG, "time": int(time.time()), "version": YOSTAR_LAUNCHER_VERSION}
+    compact = json.dumps(head, separators=(",", ":"))
+    signature = hashlib.md5(
+        (compact + YOSTAR_CONFIG_SIGNATURE_SALT).encode("ascii"), usedforsecurity=False
+    ).hexdigest()
+    request = urllib.request.Request(
+        YOSTAR_GAME_CONFIG_URL,
+        headers={
+            "Authorization": json.dumps({"head": head, "sign": signature}, separators=(",", ":")),
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            body = json.loads(response.read(256 * 1024))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(body, dict) or body.get("code") != 200 or not isinstance(body.get("data"), dict):
+        return None
+    version = body["data"].get("game_latest_version")
+    return version if game_version_key(version) else None
 
 
 def patch_static_pkg_fonts(target: Path, backup: Path, ttf_reg: bytes, ttf_bold: bytes):
@@ -701,22 +831,79 @@ def install_russian_patch(game_dir: Path, progress_cb):
 
     bak_dir = game_data / "_ENPatchBackup"
     bak_dir.mkdir(parents=True, exist_ok=True)
+    state_file = bak_dir / "_ru_patch_state.json"
+    prior_state = read_patch_state(state_file)
+    version = installed_game_version(game_dir)
+    version_key = game_version_key(version)
+    prior_version = game_version_key(prior_state.get("game_version") or LEGACY_PATCH_GAME_VERSION)
+    legacy_version = game_version_key(LEGACY_PATCH_GAME_VERSION)
+    if not version_key and prior_version != legacy_version:
+        raise RuntimeError("Не удалось определить версию игры. Проверьте файлы игры в лаунчере Yostar.")
+    build_backups = bak_dir
+    if version_key and version_key != legacy_version:
+        build_backups /= "game-" + ".".join(str(part) for part in version_key)
+        build_backups.mkdir(exist_ok=True)
+    prior_files = {str(Path(item["rel"])): item for item in patch_state_files(prior_state)}
+    legacy_hashes = {}
+    snapshot = read_patch_state(bak_dir / "_legacy_patch_hashes.json")
+    if (
+        isinstance(snapshot.get("hashes"), dict) and state_file.is_file()
+        and snapshot.get("state_hash") == file_sha256(state_file)
+    ):
+        legacy_hashes = snapshot["hashes"]
+
     key4096 = resource_path("mmap_key_4096.bin").read_bytes()
     patched_files: list[dict] = []
 
+    def prepare_backup(target: Path) -> Path | None:
+        if not target.is_file():
+            return None
+        backup = build_backups / f"{target.name}.original"
+        if backup.is_file():
+            return backup
+        source = target
+        if version_key and prior_version != version_key and prior_state.get("installed") is not False:
+            relative = str(target.relative_to(game_data))
+            prior = prior_files.get(relative, {})
+            previous_backup = bak_dir / prior.get("backup", backup.name)
+            was_patched = bool(prior) or previous_backup.is_file()
+            if was_patched:
+                patched_hash = prior.get("sha256") or legacy_hashes.get(relative)
+                if not patched_hash:
+                    return None
+                if file_sha256(target) == patched_hash:
+                    if not previous_backup.is_file():
+                        return None
+                    source = previous_backup
+        with tempfile.NamedTemporaryFile(dir=backup.parent, delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+        try:
+            shutil.copy2(source, temporary_path)
+            temporary_path.replace(backup)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+        return backup
+
     def record_file(target: Path, backup: Path):
         rel = str(target.relative_to(game_data))
-        patched_files.append({"rel": rel, "backup": backup.name})
+        patched_files.append({
+            "rel": rel,
+            "backup": str(backup.relative_to(bak_dir)),
+            "sha256": file_sha256(target),
+        })
 
     # 1. VStringPool
     progress_cb(6, "Поиск файла текстов (VStringPool)...")
     vs_target = find_vstring_bundle(game_data, key4096)
     if not vs_target:
         raise RuntimeError("Не удалось найти файл VStringPool (*.r) в папке игры.")
-    vs_bak = bak_dir / f"{vs_target.name}.original"
-    if not vs_bak.is_file():
-        progress_cb(12, "Создание резервной копии VStringPool...")
-        shutil.copy2(vs_target, vs_bak)
+    progress_cb(12, "Проверка резервной копии VStringPool...")
+    vs_bak = prepare_backup(vs_target)
+    if vs_bak is None:
+        raise RuntimeError(
+            "Не удалось подтвердить исходный файл перевода для этой версии игры.\n"
+            "Проверьте файлы в лаунчере Yostar и повторите установку."
+        )
 
     progress_cb(20, "Распаковка русского словаря (76 180 строк)...")
     raw_rz = gzip.decompress(resource_path("vstring_ru.rzru.gz").read_bytes())
@@ -756,6 +943,8 @@ def install_russian_patch(game_dir: Path, progress_cb):
         if (sid & 0x3FFFF) == 0:
             time.sleep(0)
 
+    if len(matched) < 2:
+        raise RuntimeError("Для этой версии игры требуется обновлённый перевод.")
     progress_cb(52, f"Упаковка {len(matched):,} русских строк в VStringPool...")
     matched_ids = sorted(matched.keys())
     spans = []
@@ -818,9 +1007,9 @@ def install_russian_patch(game_dir: Path, progress_cb):
         ui_found = find_static_ui_bundle(game_data)
         if ui_found:
             ui_target, sub_off, sub_size = ui_found
-            ui_bak = bak_dir / f"{ui_target.name}.original"
-            if not ui_bak.is_file():
-                shutil.copy2(ui_target, ui_bak)
+            ui_bak = prepare_backup(ui_target)
+            if ui_bak is None:
+                raise ValueError("Не удалось подтвердить исходный пакет интерфейса.")
             ui_data = json.loads(gzip.decompress(resource_path("static_ui_ru.json.gz").read_bytes()).decode("utf-8"))
             ru_map = ui_data["ru"]
             en_map = ui_data["en"]
@@ -950,22 +1139,20 @@ def install_russian_patch(game_dir: Path, progress_cb):
             ("awcxxitzquckttvmx0c5q.r", ttf_bold),
         ]:
             t_p = def_pkg / fn
-            b_p = bak_dir / f"{fn}.original"
-            if patch_font_bundle(t_p, b_p, ttf):
+            b_p = prepare_backup(t_p)
+            if b_p is not None and patch_font_bundle(t_p, b_p, ttf):
                 record_file(t_p, b_p)
 
         progress_cb(84, "Патч шрифтов катсцен и HUD (StaticPackage)...")
         static_pkg = game_data / "StreamingAssets" / ".res" / "static_package" / "6pq4a7hlp7zidu91dvvww.r"
-        static_bak = bak_dir / "6pq4a7hlp7zidu91dvvww.r.original"
-        if patch_static_pkg_fonts(static_pkg, static_bak, ttf_reg, ttf_bold):
+        static_bak = prepare_backup(static_pkg)
+        if static_bak is not None and patch_static_pkg_fonts(static_pkg, static_bak, ttf_reg, ttf_bold):
             record_file(static_pkg, static_bak)
 
         progress_cb(94, "Патч шрифтов sharedassets0 и resources.assets...")
         sa0 = game_data / "sharedassets0.assets"
-        sa0_bak = bak_dir / "sharedassets0.assets.original"
-        if sa0.is_file():
-            if not sa0_bak.is_file():
-                shutil.copy2(sa0, sa0_bak)
+        sa0_bak = prepare_backup(sa0)
+        if sa0_bak is not None:
             sf = bytearray(sa0_bak.read_bytes())
             oi = sf.find(b"OTTO")
             if oi >= 4 and len(ttf_reg) <= struct.unpack_from("<I", sf, oi - 4)[0]:
@@ -974,10 +1161,8 @@ def install_russian_patch(game_dir: Path, progress_cb):
                 record_file(sa0, sa0_bak)
 
         res_a = game_data / "resources.assets"
-        res_bak = bak_dir / "resources.assets.original"
-        if res_a.is_file():
-            if not res_bak.is_file():
-                shutil.copy2(res_a, res_bak)
+        res_bak = prepare_backup(res_a)
+        if res_bak is not None:
             rbuf = bytearray(res_bak.read_bytes())
             rpos = 0
             rchanged = False
@@ -1000,11 +1185,12 @@ def install_russian_patch(game_dir: Path, progress_cb):
     state = {
         "installed": True,
         "version": APP_VERSION,
+        "game_version": version,
         "vstring_rel": str(vs_target.relative_to(game_data)),
         "vstring_size": vs_target.stat().st_size,
         "files": patched_files,
     }
-    (bak_dir / "_ru_patch_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_patch_state(state_file, state)
     progress_cb(100, "Готово! Русский язык и шрифты успешно установлены.")
 
 
@@ -1018,13 +1204,22 @@ def rollback_to_jp(game_dir: Path, progress_cb):
         )
 
     state_file = bak_dir / "_ru_patch_state.json"
+    state = read_patch_state(state_file)
+    version = installed_game_version(game_dir)
+    version_key = game_version_key(version)
+    legacy_version = game_version_key(LEGACY_PATCH_GAME_VERSION)
+    patched_version = game_version_key(state.get("game_version") or LEGACY_PATCH_GAME_VERSION)
+    if (version_key or legacy_version) != patched_version:
+        raise RuntimeError(
+            "Резервные копии относятся к другой версии игры.\n"
+            "Для восстановления текущей версии воспользуйтесь лаунчером Yostar."
+        )
     restored = 0
     restored_names = set()
 
     if state_file.is_file():
         try:
-            st = json.loads(state_file.read_text(encoding="utf-8"))
-            files = st.get("files", [])
+            files = patch_state_files(state)
             for idx, item in enumerate(files, 1):
                 bak = bak_dir / item["backup"]
                 tgt = game_data / item["rel"]
@@ -1038,7 +1233,10 @@ def rollback_to_jp(game_dir: Path, progress_cb):
             pass
 
     # Also restore any other *.original backups found in _ENPatchBackup
-    baks = [b for b in bak_dir.glob("*.original") if b.name not in restored_names]
+    baks = (
+        [b for b in bak_dir.glob("*.original") if b.name not in restored_names]
+        if patched_version == legacy_version else []
+    )
     for idx, bak in enumerate(baks, 1):
         orig_name = bak.name[:-9]
         pct = 50 + int(idx * 50 / max(len(baks), 1))
@@ -1048,11 +1246,10 @@ def rollback_to_jp(game_dir: Path, progress_cb):
             shutil.copy2(bak, t)
             restored += 1
 
-    if state_file.is_file():
-        state_file.write_text(json.dumps({"installed": False, "files": []}, ensure_ascii=False, indent=2), encoding="utf-8")
-
     if restored == 0:
         raise RuntimeError("Не найдено файлов для восстановления в _ENPatchBackup.")
+    if state_file.is_file():
+        write_patch_state(state_file, {"installed": False, "game_version": version, "files": []})
     progress_cb(100, f"Откат завершён! Восстановлено базовых файлов: {restored}.")
 
 
@@ -1065,6 +1262,13 @@ def parse_semver(v: str) -> tuple[int, ...]:
 
 
 LOCAL_CHANGELOG = [
+    (
+        "v0.1.4",
+        "2026-11-29",
+        "• При открытии патчера и перед запуском игры проверяется версия японского клиента.\n"
+        "• Если доступно обновление, патчер показывает нужную версию и открывает лаунчер Yostar.\n"
+        "• После обновления можно переустановить русский перевод перед запуском.",
+    ),
     (
         "v0.1.3",
         "2026-11-29",
@@ -1292,6 +1496,11 @@ class PatcherApp:
         self.tray_icon = None
         self._tray_notified = False
         self.minimize_on_launch = tk.BooleanVar(value=True)
+        self._checking_game_version = False
+        self._game_version_check_finished = False
+        self._pending_game_launch = None
+        self._latest_game_version = None
+        self._opened_game_update = None
 
         self.canvas = tk.Canvas(root, width=self.W, height=self.H, highlightthickness=0, bd=0, bg="#0d1326")
         self.canvas.pack(fill="both", expand=True)
@@ -1302,6 +1511,7 @@ class PatcherApp:
         self.root.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
         self.root.bind("<FocusIn>", lambda _e: self._refresh_status())
         self._refresh_status()
+        self.root.after_idle(self._check_game_version)
         self._start_update_check()
         self._animate()
 
@@ -1454,6 +1664,9 @@ class PatcherApp:
         self.patch_badge_id = self.canvas.create_text(
             54, 218, anchor="w", text="Проверка статуса...", fill="#93c5fd", font=("Segoe UI Semibold", 9)
         )
+        self.game_version_id = self.canvas.create_text(
+            54, 241, anchor="w", text="", fill="#93c5fd", font=("Segoe UI", 9)
+        )
 
         self.status_id = self.canvas.create_text(
             54, 276, anchor="w", text="Готов к работе. Закройте игру перед установкой.",
@@ -1508,13 +1721,37 @@ class PatcherApp:
         )
 
     def _refresh_status(self):
-        text, color, _ = detect_patch_status(self.path_var.get().strip())
+        path = self.path_var.get().strip()
+        text, color, _ = detect_patch_status(path)
         self.canvas.itemconfig(self.patch_badge_id, text=text, fill=color)
+        self._refresh_game_version_status(path)
+
+    def _refresh_game_version_status(self, path):
+        installed = installed_game_version(Path(path)) if path else None
+        latest = self._latest_game_version
+        text, color = "", "#93c5fd"
+        if path and (Path(path) / "AzurPromiliaJP.exe").is_file():
+            if installed:
+                text = f"Версия игры: {installed}"
+            else:
+                text = "Установленная версия игры не определена"
+            if self._checking_game_version:
+                text += " · Проверяем обновления…"
+            elif installed and latest:
+                if game_version_key(latest) > game_version_key(installed):
+                    text += f" · Обновите игру до {latest}"
+                    color = "#fb923c"
+                else:
+                    text += " · Обновление не требуется"
+            elif self._game_version_check_finished and not latest:
+                text += " · Yostar: проверка недоступна"
+        self.canvas.itemconfig(self.game_version_id, text=text, fill=color)
 
     def _browse(self):
         d = filedialog.askdirectory(title="Выберите папку игры AZUPRO_JP")
         if d:
             self.path_var.set(d)
+            self._check_game_version()
 
     def _set_progress(self, pct: float, text: str):
         self.root.after(0, self._apply_progress_ui, pct, text)
@@ -1550,6 +1787,7 @@ class PatcherApp:
         self.btn_install.config(state=st)
         self.btn_rollback.config(state=st)
         self.btn_browse.config(state=st)
+        self.path_entry.config(state=st)
         self.btn_play.config(state=st)
         self.btn_launcher.config(state=st)
 
@@ -1577,6 +1815,30 @@ class PatcherApp:
                 self.root.after(0, lambda: (self._refresh_status(), self._apply_progress_ui(0, f"Ошибка: {msg[:70]}"), messagebox.showerror("Ошибка", msg)))
             finally:
                 self.root.after(0, lambda: self._set_busy(False))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _start_game_version_check(self):
+        self.game_update_info = None
+        path_str = self.path_var.get().strip()
+        if not path_str or not Path(path_str).is_dir():
+            return
+
+        def worker():
+            try:
+                res = check_yostar_game_version(Path(path_str))
+                if res:
+                    local_v, latest_v, need_upd = res
+                    if need_upd:
+                        self.game_update_info = (local_v, latest_v)
+                        self.root.after(
+                            0,
+                            lambda: self._apply_progress_ui(
+                                0, f"⚠ Доступно обновление игры ({local_v} → {latest_v}). Откройте лаунчер!"
+                            ),
+                        )
+            except Exception:
+                pass
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1731,6 +1993,77 @@ class PatcherApp:
             messagebox.showinfo("Игра уже запущена", "AzurPromiliaJP.exe уже работает.")
             return
 
+        self._pending_game_launch = path_str
+        self._check_game_version()
+
+    def _check_game_version(self):
+        path = self.path_var.get().strip()
+        if self._checking_game_version or not path or not (Path(path) / "AzurPromiliaJP.exe").is_file():
+            return
+        self._checking_game_version = True
+        self._refresh_game_version_status(path)
+
+        def worker():
+            remember_legacy_patch_files(Path(path))
+            latest = fetch_latest_game_version()
+            try:
+                self.root.after(0, self._finish_game_version_check, path, latest)
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_game_version_check(self, checked_path, latest):
+        self._checking_game_version = False
+        self._game_version_check_finished = True
+        self._latest_game_version = latest
+        path = self.path_var.get().strip()
+        play_requested = self._pending_game_launch == path
+        self._pending_game_launch = None
+        self._refresh_status()
+        if self.busy or not path or (not play_requested and checked_path != path):
+            return
+        game_dir = Path(path)
+        if not (game_dir / "AzurPromiliaJP.exe").is_file():
+            return
+        installed = installed_game_version(game_dir)
+        if latest and installed and game_version_key(latest) > game_version_key(installed):
+            update = (game_dir, latest)
+            if self._opened_game_update != update or play_requested:
+                self._restore_from_tray()
+                if self._on_launch_launcher(official_only=True):
+                    self._opened_game_update = update
+                    self._apply_progress_ui(0, f"Обновите игру до {latest} в лаунчере Yostar.")
+                    messagebox.showinfo(
+                        "Обновите игру",
+                        f"Установлена версия {installed}. Доступна версия {latest}.\n\n"
+                        "Лаунчер Yostar открыт. Обновите игру в лаунчере, затем вернитесь в патчер.",
+                        parent=self.root,
+                    )
+            return
+        if not play_requested:
+            return
+        if not latest or not installed:
+            self._restore_from_tray()
+            use_launcher = messagebox.askyesnocancel(
+                "Не удалось проверить версию игры",
+                "Да — открыть лаунчер Yostar для проверки.\n"
+                "Нет — запустить установленную игру.\n"
+                "Отмена — вернуться к патчеру.",
+                parent=self.root,
+            )
+            if use_launcher is not False:
+                if use_launcher:
+                    self._on_launch_launcher()
+                return
+        self._launch_checked_game(game_dir)
+
+    def _launch_checked_game(self, game_dir):
+        if is_game_running():
+            self._restore_from_tray()
+            messagebox.showinfo("Игра уже запущена", "AzurPromiliaJP.exe уже работает.")
+            return
+        game_exe = game_dir / "AzurPromiliaJP.exe"
         launch_params = get_game_launch_params(game_dir)
 
         def do_launch():
@@ -1743,7 +2076,7 @@ class PatcherApp:
                 self._restore_from_tray()
                 messagebox.showerror("Ошибка запуска игры", str(ex))
 
-        _, _, is_installed = detect_patch_status(path_str)
+        _, _, is_installed = detect_patch_status(str(game_dir))
         if not is_installed:
             self._restore_from_tray()
             ans = messagebox.askyesnocancel(
@@ -1759,12 +2092,12 @@ class PatcherApp:
                 return
         do_launch()
 
-    def _on_launch_launcher(self):
+    def _on_launch_launcher(self, *, official_only=False):
         if self.busy:
-            return
+            return False
         path_str = self.path_var.get().strip()
         game_dir = Path(path_str) if path_str else Path(auto_detect_game_dir() or ".")
-        launcher_exe = find_launcher_exe(game_dir)
+        launcher_exe = find_launcher_exe(game_dir, official_only=official_only)
         if not launcher_exe:
             self._restore_from_tray()
             picked = filedialog.askopenfilename(
@@ -1772,17 +2105,22 @@ class PatcherApp:
                 filetypes=[("Исполняемые файлы", "*.exe")],
             )
             if not picked:
-                return
+                return False
             launcher_exe = Path(picked)
+            if official_only and launcher_exe.name.casefold() != YOSTAR_LAUNCHER_EXE.casefold():
+                messagebox.showwarning("Лаунчер Yostar", f"Выберите файл {YOSTAR_LAUNCHER_EXE}.", parent=self.root)
+                return False
             cfg = load_user_config()
             cfg["launcher_exe"] = str(launcher_exe)
             save_user_config(cfg)
         try:
             launch_exe_windows(launcher_exe)
             self._apply_progress_ui(0, f"Лаунчер запущен ({launcher_exe.name}).")
+            return True
         except Exception as ex:
             self._restore_from_tray()
             messagebox.showerror("Ошибка запуска лаунчера", str(ex))
+            return False
 
     def _on_update(self):
         if not self.update_info or self.busy:
@@ -1810,6 +2148,13 @@ class PatcherApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_install(self):
+        path = self.path_var.get().strip()
+        installed = installed_game_version(Path(path)) if path else None
+        latest = self._latest_game_version
+        if installed and latest and game_version_key(latest) > game_version_key(installed):
+            self._apply_progress_ui(0, f"Сначала обновите игру до {latest} в лаунчере Yostar.")
+            self._check_game_version()
+            return
         self._run_worker(install_russian_patch, "Установка завершена")
 
     def _on_rollback(self):
