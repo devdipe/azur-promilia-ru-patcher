@@ -20,7 +20,7 @@ import pystray
 from Crypto.Cipher import AES
 from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
-APP_VERSION = "0.1.4"
+APP_VERSION = "0.1.5"
 GITHUB_REPO = "devdipe/azur-promilia-ru-patcher"
 YOSTAR_GAME_CONFIG_URL = "https://api-launcher-jp.yo-star.com/api/launcher/game/config"
 YOSTAR_GAME_TAG = "AZUPRO_JP"
@@ -1263,6 +1263,11 @@ def parse_semver(v: str) -> tuple[int, ...]:
 
 LOCAL_CHANGELOG = [
     (
+        "v0.1.5",
+        "2026-12-02",
+        "• Автоматическое обновление перевода: при первом запуске новой версии патчера он сам переустанавливает обновлённый русский патч в игру.",
+    ),
+    (
         "v0.1.4",
         "2026-11-29",
         "• При открытии патчера и перед запуском игры проверяется версия японского клиента.\n"
@@ -1514,6 +1519,7 @@ class PatcherApp:
         self.root.after_idle(self._check_game_version)
         self._start_update_check()
         self._animate()
+        self.root.after(450, self._auto_apply_on_new_version)
 
     def _apply_window_icon(self):
         try:
@@ -1841,6 +1847,21 @@ class PatcherApp:
                 pass
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _auto_apply_on_new_version(self):
+        cfg = load_user_config()
+        last_ver = str(cfg.get("last_patcher_version") or "").strip()
+        if last_ver == APP_VERSION:
+            return
+        cfg["last_patcher_version"] = APP_VERSION
+        save_user_config(cfg)
+        path_str = self.path_var.get().strip()
+        if not path_str or not (Path(path_str) / "AzurPromiliaJP_Data").is_dir():
+            return
+        if is_game_running() or self.busy:
+            return
+        self._apply_progress_ui(5, f"Обновление патчера до v{APP_VERSION} — авто-установка перевода...")
+        self._run_worker(install_russian_patch, f"Перевод обновлён до v{APP_VERSION}")
 
     def _start_update_check(self):
         def worker():
