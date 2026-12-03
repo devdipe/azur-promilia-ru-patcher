@@ -20,7 +20,7 @@ import pystray
 from Crypto.Cipher import AES
 from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
-APP_VERSION = "0.1.5"
+APP_VERSION = "0.1.6"
 GITHUB_REPO = "devdipe/azur-promilia-ru-patcher"
 YOSTAR_GAME_CONFIG_URL = "https://api-launcher-jp.yo-star.com/api/launcher/game/config"
 YOSTAR_GAME_TAG = "AZUPRO_JP"
@@ -1263,6 +1263,13 @@ def parse_semver(v: str) -> tuple[int, ...]:
 
 LOCAL_CHANGELOG = [
     (
+        "v0.1.6",
+        "2026-12-03",
+        "• Фоновый мониторинг файлов перевода (каждые 8 сек): если игра скачала хотфикс и сбросила перевод, патчер сразу пришлёт уведомление «Закройте игру — патчер сам переустановит язык».\n"
+        "• Полная авто-переустановка после закрытия игры или обновления через лаунчер: как только игра закрывается (или если она не запущена), патчер сам накатывает русский перевод на новые файлы и уведомляет о готовности.\n"
+        "• Перед нажатием «▶ Запустить игру» файл языка перепроверяется и при сбросе переустанавливается автоматически без лишних вопросов.",
+    ),
+    (
         "v0.1.5",
         "2026-12-02",
         "• Автоматическое обновление перевода: при первом запуске новой версии патчера он сам переустанавливает обновлённый русский патч в игру.",
@@ -1520,6 +1527,8 @@ class PatcherApp:
         self._start_update_check()
         self._animate()
         self.root.after(450, self._auto_apply_on_new_version)
+        self._hotfix_notified = False
+        self._start_hotfix_watcher()
 
     def _apply_window_icon(self):
         try:
@@ -1797,13 +1806,15 @@ class PatcherApp:
         self.btn_play.config(state=st)
         self.btn_launcher.config(state=st)
 
-    def _run_worker(self, fn, done_title: str, on_success=None):
+    def _run_worker(self, fn, done_title: str, on_success=None, silent: bool = False):
         path_str = self.path_var.get().strip()
         if not path_str or not Path(path_str).is_dir():
-            messagebox.showwarning("Путь не указан", "Укажите существующую папку с игрой (AZUPRO_JP).")
+            if not silent:
+                messagebox.showwarning("Путь не указан", "Укажите существующую папку с игрой (AZUPRO_JP).")
             return
         if is_game_running():
-            messagebox.showwarning("Игра запущена", "Сначала закройте AzurPromiliaJP.exe, затем повторите.")
+            if not silent:
+                messagebox.showwarning("Игра запущена", "Сначала закройте AzurPromiliaJP.exe, затем повторите.")
             return
         self._set_busy(True)
         self.progress_val = 0.0
@@ -1814,11 +1825,16 @@ class PatcherApp:
                 fn(Path(path_str), self._set_progress)
                 if on_success:
                     self.root.after(0, lambda: (self._refresh_status(), on_success()))
+                elif silent:
+                    self.root.after(0, self._refresh_status)
                 else:
                     self.root.after(0, lambda: (self._refresh_status(), messagebox.showinfo(done_title, "Операция успешно завершена!")))
             except Exception as ex:
                 msg = str(ex)
-                self.root.after(0, lambda: (self._refresh_status(), self._apply_progress_ui(0, f"Ошибка: {msg[:70]}"), messagebox.showerror("Ошибка", msg)))
+                if silent:
+                    self.root.after(0, lambda: (self._refresh_status(), self._apply_progress_ui(0, f"Ошибка авто-патча: {msg[:60]}")))
+                else:
+                    self.root.after(0, lambda: (self._refresh_status(), self._apply_progress_ui(0, f"Ошибка: {msg[:70]}"), messagebox.showerror("Ошибка", msg)))
             finally:
                 self.root.after(0, lambda: self._set_busy(False))
 
@@ -1847,6 +1863,82 @@ class PatcherApp:
                 pass
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _notify_tray(self, title: str, message: str):
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.notify(message, title)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _was_patch_wanted(game_dir_str: str) -> bool:
+        try:
+            sf = Path(game_dir_str) / "AzurPromiliaJP_Data" / "_ENPatchBackup" / "_ru_patch_state.json"
+            if sf.is_file():
+                return bool(json.loads(sf.read_text(encoding="utf-8")).get("installed"))
+        except Exception:
+            pass
+        return False
+
+    def _start_hotfix_watcher(self):
+        def loop():
+            while True:
+                time.sleep(8)
+                try:
+                    if self.busy:
+                        continue
+                    path_str = self.path_var.get().strip()
+                    if not path_str or not (Path(path_str) / "AzurPromiliaJP_Data").is_dir():
+                        continue
+                    if not self._was_patch_wanted(path_str):
+                        self._hotfix_notified = False
+                        continue
+                    _, _, is_installed = detect_patch_status(path_str)
+                    if is_installed:
+                        self._hotfix_notified = False
+                        continue
+                    if is_game_running():
+                        if not self._hotfix_notified:
+                            self._hotfix_notified = True
+                            self.root.after(0, lambda: (
+                                self._refresh_status(),
+                                self._apply_progress_ui(0, "⚠ Хотфикс обновил файлы! Закройте игру для авто-патча."),
+                                self._notify_tray(
+                                    "Обнаружено обновление файлов игры!",
+                                    "Хотфикс сбросил русский язык. Закройте игру — патчер сам переустановит перевод.",
+                                ),
+                            ))
+                    else:
+                        self._hotfix_notified = False
+                        self.root.after(0, self._auto_repatch_after_hotfix)
+                except Exception:
+                    pass
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    def _auto_repatch_after_hotfix(self):
+        if self.busy or is_game_running():
+            return
+        path_str = self.path_var.get().strip()
+        if not path_str or not self._was_patch_wanted(path_str):
+            return
+        _, _, is_installed = detect_patch_status(path_str)
+        if is_installed:
+            return
+        self._apply_progress_ui(5, "Файлы игры обновились — автоматическая переустановка перевода...")
+        self._run_worker(
+            install_russian_patch,
+            "Перевод восстановлен",
+            on_success=lambda: (
+                self._apply_progress_ui(100, "✓ Перевод автоматически восстановлен после обновления игры!"),
+                self._notify_tray(
+                    "Русский перевод восстановлен ✦",
+                    "Файлы игры обновились — патчер автоматически переустановил перевод. Можно запускать игру!",
+                ),
+            ),
+            silent=True,
+        )
 
     def _auto_apply_on_new_version(self):
         cfg = load_user_config()
@@ -2099,10 +2191,14 @@ class PatcherApp:
 
         _, _, is_installed = detect_patch_status(str(game_dir))
         if not is_installed:
+            if self._was_patch_wanted(str(game_dir)):
+                self._apply_progress_ui(5, "Файлы игры обновились — авто-переустановка перевода перед запуском...")
+                self._run_worker(install_russian_patch, "Установка завершена", on_success=do_launch, silent=True)
+                return
             self._restore_from_tray()
             ans = messagebox.askyesnocancel(
                 "Русский патч не установлен",
-                "Русский перевод сейчас не установлен (возможно, игра обновилась через лаунчер).\n\n"
+                "Русский перевод сейчас не установлен.\n\n"
                 "• Да — установить русский перевод и сразу запустить игру\n"
                 "• Нет — запустить игру как есть (JP)",
             )
